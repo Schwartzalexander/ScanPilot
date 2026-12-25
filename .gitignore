@@ -1,0 +1,16 @@
+/target/
+/runtime/
+/dist/
+/config.toml
+/state.db*
+/logs/
+/work/
+*.zip
+__pycache__/
+/resources/python/
+/resources/tesseract/
+/resources/licenses/
+/resources/runtime-sha256.json
+/temp/
+/window.ron
+/test-result.json

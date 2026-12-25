@@ -1,0 +1,687 @@
+//! Blocking, bounded Ollama client. Model output is data, never filesystem authority.
+use crate::{config::Config, index::Directory, model::{Destination, Metadata, OcrPage}};
+use anyhow::{Context, Result, bail, ensure};
+use reqwest::{Url, blocking::Client};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::{Read, Write},
+    net::{IpAddr, ToSocketAddrs},
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    thread,
+    time::Duration,
+};
+
+pub const DEFAULT_CORRECTION_PROMPT: &str = include_str!("../prompts/correction.txt");
+pub const DEFAULT_ANALYSIS_PROMPT: &str = include_str!("../prompts/metadata.txt");
+pub const DEFAULT_RANKING_PROMPT: &str = include_str!("../prompts/ranking.txt");
+
+pub trait LlmBackend: Send + Sync {
+    fn models(&self) -> Result<Vec<String>>;
+    fn correct(&self, pages: &[OcrPage]) -> Result<Vec<OcrPage>>;
+    fn analyze(&self, pages: &[OcrPage]) -> Result<Metadata>;
+    fn rank(&self, metadata: &Metadata, dirs: &[Directory]) -> Result<Vec<Destination>>;
+}
+
+pub struct Ollama {
+    client: Client,
+    base_url: Url,
+    analysis_model: String,
+    correction_model: String,
+    context_tokens: usize,
+    temperature: f32,
+    retries: u32,
+    batch_size: usize,
+    prompts: PathBuf,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Ollama {
+    pub fn new(config: &Config, app_dir: &Path) -> Result<Self> {
+        initialize_prompts(app_dir)?;
+        let url = Url::parse(&config.ollama.base_url).context("Ollama URL is invalid")?;
+        ensure!(matches!(url.scheme(), "http" | "https") && url.host_str().is_some(), "Ollama requires an http(s) URL");
+        ensure!(url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none(), "Ollama URL must not include credentials, a query, or a fragment");
+        ensure!((1..=86400).contains(&config.ollama.timeout_seconds), "Ollama timeout must be 1..86400 seconds");
+        ensure!((2048..=1_048_576).contains(&config.ollama.context_tokens), "Ollama context must be 2048..1048576 tokens");
+        ensure!(config.ollama.temperature.is_finite() && (0.0..=2.0).contains(&config.ollama.temperature), "Ollama temperature must be 0..2");
+        ensure!(config.ollama.retries <= 8, "At most eight Ollama retries are supported");
+        ensure!(config.ocr.page_batch_size > 0, "OCR page batch size must be positive");
+        // Pin DNS resolution and disable environment proxies/redirects: never leak PDFs to a cloud redirect.
+        let host = url.host_str().context("Missing Ollama host")?;
+        let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+        let port = url.port_or_known_default().context("Missing Ollama port")?;
+        let addresses: Vec<_> = (host_unbracketed, port).to_socket_addrs()
+            .context("Cannot resolve Ollama server; check URL, LAN connection, and DNS")?.collect();
+        ensure!(!addresses.is_empty() && addresses.iter().all(|address| trusted_ip(address.ip())),
+            "Ollama must be on localhost or a private/link-local LAN address. Public/cloud endpoints are not allowed.");
+        let client = Client::builder()
+            .no_proxy().redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(config.ollama.timeout_seconds))
+            .connect_timeout(Duration::from_secs(config.ollama.timeout_seconds.min(10)))
+            .resolve_to_addrs(host_unbracketed, &addresses)
+            .build().context("Create Ollama HTTP client")?;
+        Ok(Self {
+            client, base_url: url, analysis_model: config.ollama.analysis_model.clone(),
+            correction_model: if config.ollama.correction_model.trim().is_empty() { config.ollama.analysis_model.clone() } else { config.ollama.correction_model.clone() },
+            context_tokens: config.ollama.context_tokens,
+            temperature: config.ollama.temperature, retries: config.ollama.retries,
+            batch_size: config.ocr.page_batch_size, prompts: app_dir.join("prompts"),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn cancellation_handle(&self) -> Arc<AtomicBool> { self.cancelled.clone() }
+    pub fn cancel(&self) { self.cancelled.store(true, Ordering::Release); }
+    pub fn reset_cancellation(&self) { self.cancelled.store(false, Ordering::Release); }
+
+    fn check_cancelled(&self) -> Result<()> {
+        ensure!(!self.cancelled.load(Ordering::Acquire), "Ollama processing cancelled");
+        Ok(())
+    }
+
+    fn endpoint(&self, endpoint: &str) -> Url {
+        let mut url = self.base_url.clone();
+        url.set_path(&format!("{}/api/{endpoint}", url.path().trim_end_matches('/')));
+        url
+    }
+
+    fn prompt(&self, filename: &str, default: &str) -> Result<String> {
+        let path = self.prompts.join(filename);
+        match fs::metadata(&path) {
+            Ok(metadata) => {
+                ensure!(metadata.len() <= 65536, "Prompt {} exceeds 64 KB", path.display());
+                let prompt = fs::read_to_string(&path).with_context(|| format!("Read editable prompt {}", path.display()))?;
+                ensure!(!prompt.trim().is_empty(), "Prompt {} is empty; reset it in settings", path.display());
+                Ok(prompt)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(default.to_owned()),
+            Err(error) => Err(error).with_context(|| format!("Read prompt {}", path.display())),
+        }
+    }
+
+    /// Conservative byte-based token upper bound. Reserve output context, never truncate inputs.
+    fn budget(&self, system: &str) -> Result<usize> {
+        let budget = self.context_tokens.saturating_sub(system.len() + 256) / 3;
+        ensure!(budget >= 256, "Prompt is too large for the configured Ollama context; shorten it or increase context_tokens");
+        Ok(budget)
+    }
+
+    fn backoff(&self, attempt: u32) -> Result<()> {
+        use rand::Rng;
+        let jitter = rand::rng().random_range(0..=200_u64);
+        let delay = Duration::from_millis((250_u64 * (1_u64 << attempt.min(6))) + jitter);
+        let started = std::time::Instant::now();
+        while started.elapsed() < delay {
+            self.check_cancelled()?;
+            thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    }
+
+    fn http_json(&self, endpoint: &str, body: Option<&Value>) -> Result<Value> {
+        let mut last_error = None;
+        for attempt in 0..=self.retries {
+            self.check_cancelled()?;
+            let request = match body {
+                Some(body) => self.client.post(self.endpoint(endpoint)).json(body),
+                None => self.client.get(self.endpoint(endpoint)),
+            };
+            match request.send() {
+                Ok(response) => {
+                    let status = response.status();
+                    let retry = status.as_u16() == 429 || status.is_server_error();
+                    let mut bytes = Vec::new();
+                    response.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes).context("Read Ollama response")?;
+                    ensure!(bytes.len() <= 16 * 1024 * 1024, "Ollama response exceeded 16 MB");
+                    self.check_cancelled()?;
+                    if status.is_success() {
+                        return serde_json::from_slice(&bytes).context("Ollama returned invalid JSON");
+                    }
+                    // Do not echo raw server/model data, which may contain document text.
+                    let message = if status.as_u16() == 404 {
+                        "Ollama endpoint/model not found; select an installed model and verify the server supports structured /api/chat"
+                    } else { "Ollama rejected the request; check model availability, server resources, and API compatibility" };
+                    last_error = Some(anyhow::anyhow!("{message} (HTTP {status})"));
+                    if !retry { break; }
+                }
+                Err(error) => {
+                    last_error = Some(anyhow::anyhow!("Ollama connection/timeout error. Check the configured server and timeout: {error}"));
+                }
+            }
+            if attempt < self.retries { self.backoff(attempt)?; }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Ollama request failed")))
+    }
+
+    fn structured<T, F>(&self, model: &str, system: &str, input: &Value, schema: Value, validate: F) -> Result<T>
+    where T: DeserializeOwned, F: Fn(&T) -> Result<()> {
+        ensure!(!model.trim().is_empty(), "Select an installed Ollama model in settings");
+        let user = serde_json::to_string(input)?;
+        ensure!(user.len() <= self.budget(system)?, "Input does not fit the configured Ollama context. Increase context_tokens or reduce the page batch size; no text was truncated.");
+        let body = json!({
+            "model": model, "stream": false, "think": false, "format": schema,
+            "messages": [
+                {"role":"system","content":system},
+                {"role":"user","content":user}
+            ],
+            "options": {
+                "num_ctx":self.context_tokens, "temperature":self.temperature,
+                "num_predict": (self.context_tokens.saturating_sub(system.len() + user.len() + 256)).min(16384)
+            }
+        });
+        let mut last = None;
+        for attempt in 0..=self.retries {
+            self.check_cancelled()?;
+            let envelope = self.http_json("chat", Some(&body))?;
+            let result = (|| {
+                ensure!(envelope["done"].as_bool() == Some(true), "Ollama response was incomplete");
+                ensure!(envelope["done_reason"].as_str() != Some("length"), "Ollama output reached its context/output limit; increase context_tokens");
+                ensure!(envelope["message"]["tool_calls"].as_array().is_none_or(|calls| calls.is_empty()), "Ollama unexpectedly returned tool calls; response rejected");
+                let content = envelope["message"]["content"].as_str().context("Ollama response has no message content")?;
+                let output: T = serde_json::from_str(content).context("Model output does not match the required JSON schema")?;
+                validate(&output)?;
+                Ok(output)
+            })();
+            match result {
+                Ok(output) => return Ok(output),
+                Err(error) => last = Some(error),
+            }
+            if attempt < self.retries { self.backoff(attempt)?; }
+        }
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("Invalid model output")))
+    }
+
+    pub fn models(&self) -> Result<Vec<String>> {
+        let value = self.http_json("tags", None)?;
+        let values = value["models"].as_array().context("Ollama /api/tags returned no model list")?;
+        let mut names = Vec::new();
+        for value in values {
+            let name = value["name"].as_str().context("Ollama model has no name")?;
+            ensure!(!name.trim().is_empty() && name.len() <= 1024, "Invalid Ollama model name");
+            names.push(name.to_owned());
+        }
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
+    pub fn correct(&self, pages: &[OcrPage]) -> Result<Vec<OcrPage>> {
+        crate::pdf::validate_pages(pages)?;
+        let prompt = self.prompt("correction.txt", DEFAULT_CORRECTION_PROMPT)?;
+        let budget = self.budget(&prompt)?;
+        let mut corrected = pages.to_vec();
+        // Whole-page correction preserves the complete old-text evidence and stable line coverage.
+        let batches = pack_values(pages.iter().map(|page| json!({
+            "number":page.number, "original_text":page.original_text,
+            "lines":page.lines.iter().map(|line| json!({"id":line.id,"text":line.text})).collect::<Vec<_>>()
+        })).collect(), budget.saturating_sub(32), self.batch_size)?;
+        for batch in batches {
+            let expected: Vec<_> = batch.iter().map(|value| {
+                let number = value["number"].as_u64().unwrap_or(0) as usize;
+                &pages[number - 1]
+            }).collect();
+            let output: Correction = self.structured(&self.correction_model, &prompt, &json!({"pages":batch}), correction_schema(), |output: &Correction| {
+                validate_correction(output, &expected)
+            })?;
+            for page in output.pages {
+                for (line, changed) in corrected[page.number - 1].lines.iter_mut().zip(page.lines) {
+                    line.text = changed.text;
+                }
+            }
+        }
+        Ok(corrected)
+    }
+
+    fn analyze_values(&self, prompt: &str, values: Vec<Value>, aggregation: bool) -> Result<Vec<Metadata>> {
+        let batches = pack_values(values, self.budget(prompt)?.saturating_sub(96), self.batch_size)?;
+        batches.into_iter().map(|batch| {
+            let result: StrictMetadata = self.structured(&self.analysis_model, prompt,
+                &json!({"stage":if aggregation {"aggregate_all_partials"} else {"extract_document_parts"}, "parts":batch}),
+                metadata_schema(), |value: &StrictMetadata| validate_metadata(&value.0))?;
+            Ok(result.0)
+        }).collect()
+    }
+
+    pub fn analyze(&self, pages: &[OcrPage]) -> Result<Metadata> {
+        crate::pdf::validate_pages(pages)?;
+        let prompt = self.prompt("metadata.txt", DEFAULT_ANALYSIS_PROMPT)?;
+        let budget = self.budget(&prompt)?.saturating_sub(128);
+        let mut parts = Vec::new();
+        // Split oversized pages at Unicode boundaries, carrying the page number on every part.
+        // Every corrected line is represented; old conflicting OCR is not used as authority here.
+        for page in pages {
+            let text = page.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
+            for (part, text) in split_text(&text, budget / 2)?.into_iter().enumerate() {
+                parts.push(json!({"page":page.number,"part":part + 1,"text":text}));
+            }
+        }
+        let mut metadata = self.analyze_values(&prompt, parts, false)?;
+        for _ in 0..32 {
+            if metadata.len() == 1 { return Ok(metadata.remove(0)); }
+            let previous = metadata.len();
+            // Aggregation must be allowed to combine more than one page-batch even when
+            // the user selected single-page OCR requests.
+            let values = metadata.into_iter().map(serde_json::to_value).collect::<std::result::Result<Vec<_>, _>>()?;
+            let batches = pack_values(values, self.budget(&prompt)?.saturating_sub(96), usize::MAX)?;
+            metadata = batches.into_iter().map(|batch| {
+                let value: StrictMetadata = self.structured(&self.analysis_model, &prompt,
+                    &json!({"stage":"aggregate_all_partials","parts":batch}), metadata_schema(),
+                    |value: &StrictMetadata| validate_metadata(&value.0))?;
+                Ok(value.0)
+            }).collect::<Result<_>>()?;
+            ensure!(metadata.len() < previous, "Metadata aggregation cannot fit multiple partial results in context; increase context_tokens or shorten the analysis prompt. All pages were read, but no partial metadata will be used.");
+        }
+        bail!("Metadata aggregation exceeded 32 stages; split this document")
+    }
+
+    pub fn rank(&self, metadata: &Metadata, dirs: &[Directory]) -> Result<Vec<Destination>> {
+        validate_metadata(metadata)?;
+        if dirs.is_empty() { return Ok(Vec::new()); }
+        let prompt = self.prompt("ranking.txt", DEFAULT_RANKING_PROMPT)?;
+        let mut lookup = HashMap::new();
+        for directory in dirs {
+            ensure!(!directory.id.is_empty() && lookup.insert(directory.id.as_str(), directory).is_none(), "Directory candidates contain missing/duplicate IDs");
+        }
+        let overhead = serde_json::to_vec(metadata)?.len() + 128;
+        let budget = self.budget(&prompt)?.checked_sub(overhead).context("Metadata leaves no context for directory ranking; increase context_tokens")?;
+        let candidates = dirs.iter().map(|directory| json!({"id":directory.id, "path":directory.path})).collect();
+        let batches = pack_values(candidates, budget, 64)?;
+        let mut choices = Vec::new();
+        for batch in batches {
+            let allowed: HashSet<_> = batch.iter().filter_map(|value| value["id"].as_str()).collect();
+            let result: Ranking = self.structured(&self.analysis_model, &prompt, &json!({"metadata":metadata,"candidates":batch}),
+                ranking_schema(), |value: &Ranking| validate_ranking(value, &allowed))?;
+            choices.extend(result.destinations);
+        }
+        // Rank shortlisted results across all batches without inventing comparability scores.
+        // Limit four results per batch, then repeatedly reduce while retaining full candidate paths.
+        let mut rounds = 0;
+        while choices.len() > 4 {
+            rounds += 1;
+            ensure!(rounds <= 32, "Directory ranking exceeded aggregation limit; reduce candidate count");
+            let old_len = choices.len();
+            let candidates: Vec<Value> = choices.iter().map(|choice| json!({
+                "id":choice.directory_id, "path":lookup[choice.directory_id.as_str()].path,
+                "previous_reason":choice.reason, "new_components":choice.new_components,
+            })).collect();
+            let batches = pack_values(candidates, budget, 32)?;
+            let mut next = Vec::new();
+            for batch in batches {
+                let allowed: HashSet<_> = batch.iter().filter_map(|value| value["id"].as_str()).collect();
+                let result: Ranking = self.structured(&self.analysis_model, &prompt, &json!({"metadata":metadata,"candidates":batch}),
+                    ranking_schema(), |value: &Ranking| validate_ranking(value, &allowed))?;
+                next.extend(result.destinations);
+            }
+            ensure!(next.len() < old_len, "Directory ranking cannot aggregate within this context; increase context_tokens");
+            choices = next;
+        }
+        choices.into_iter().map(|choice| {
+            let directory = lookup.get(choice.directory_id.as_str()).context("Model invented a directory ID")?;
+            let mut path = directory.path.clone();
+            for component in &choice.new_components { path.push(component); }
+            Ok(Destination { directory_id: choice.directory_id, path: path.to_string_lossy().into(),
+                reason: choice.reason, new_components: choice.new_components })
+        }).collect()
+    }
+
+    /// Optional local embeddings for directory-path retrieval. Never reads archive files.
+    pub fn embed_paths(&self, paths: &[String], model: &str) -> Result<Vec<Vec<f32>>> {
+        ensure!(!model.trim().is_empty(), "Select an embedding model before enabling embeddings");
+        ensure!(!paths.is_empty() && paths.len() <= 128 && paths.iter().all(|path| path.len() <= 16384), "Embedding batch is empty or too large");
+        let response = self.http_json("embed", Some(&json!({"model":model, "input":paths, "truncate":false})))?;
+        let embeddings: Vec<Vec<f32>> = serde_json::from_value(response["embeddings"].clone()).context("Ollama /api/embed response is incompatible")?;
+        ensure!(embeddings.len() == paths.len(), "Ollama embeddings do not cover every directory path");
+        let dimensions = embeddings.first().map_or(0, Vec::len);
+        ensure!(dimensions > 0 && dimensions <= 65536 && embeddings.iter().all(|vector| vector.len() == dimensions && vector.iter().all(|value| value.is_finite())), "Invalid embedding dimensions or values");
+        Ok(embeddings)
+    }
+}
+
+impl LlmBackend for Ollama {
+    fn models(&self) -> Result<Vec<String>> { Ollama::models(self) }
+    fn correct(&self, pages: &[OcrPage]) -> Result<Vec<OcrPage>> { Ollama::correct(self, pages) }
+    fn analyze(&self, pages: &[OcrPage]) -> Result<Metadata> { Ollama::analyze(self, pages) }
+    fn rank(&self, metadata: &Metadata, dirs: &[Directory]) -> Result<Vec<Destination>> { Ollama::rank(self, metadata, dirs) }
+}
+
+fn trusted_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00 ||
+            (ip.segments()[0] & 0xffc0) == 0xfe80 || ip.to_ipv4_mapped().is_some_and(|ip| trusted_ip(IpAddr::V4(ip))),
+    }
+}
+
+/// Install only missing files; custom prompts always survive upgrades.
+pub fn initialize_prompts(app_dir: &Path) -> Result<()> {
+    let directory = app_dir.join("prompts");
+    fs::create_dir_all(&directory).context("Create editable portable prompt directory")?;
+    for (name, content) in [
+        ("correction.txt", DEFAULT_CORRECTION_PROMPT),
+        ("metadata.txt", DEFAULT_ANALYSIS_PROMPT),
+        ("ranking.txt", DEFAULT_RANKING_PROMPT),
+    ] {
+        match fs::OpenOptions::new().write(true).create_new(true).open(directory.join(name)) {
+            Ok(mut file) => {
+                file.write_all(content.as_bytes())?;
+                file.sync_all()?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).with_context(|| format!("Install default prompt {name}")),
+        }
+    }
+    Ok(())
+}
+
+fn pack_values(values: Vec<Value>, budget: usize, limit: usize) -> Result<Vec<Vec<Value>>> {
+    ensure!(limit > 0, "Batch size must be positive");
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    let mut size = 2;
+    for value in values {
+        let length = serde_json::to_vec(&value)?.len() + 1;
+        ensure!(length + 2 <= budget, "A complete page/candidate does not fit the configured context. Increase context_tokens; no input was silently truncated.");
+        if !batch.is_empty() && (size + length > budget || batch.len() >= limit) {
+            batches.push(std::mem::take(&mut batch));
+            size = 2;
+        }
+        batch.push(value);
+        size += length;
+    }
+    if !batch.is_empty() { batches.push(batch); }
+    Ok(batches)
+}
+
+fn split_text(text: &str, bytes: usize) -> Result<Vec<String>> {
+    ensure!(bytes >= 4, "Context too small to split document text");
+    if text.is_empty() { return Ok(vec![String::new()]); }
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = (start + bytes).min(text.len());
+        while !text.is_char_boundary(end) { end -= 1; }
+        pieces.push(text[start..end].to_owned());
+        start = end;
+    }
+    Ok(pieces)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Correction { pages: Vec<CorrectedPage> }
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorrectedPage { number: usize, lines: Vec<CorrectedLine> }
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorrectedLine { id: String, text: String }
+
+fn validate_correction(output: &Correction, expected: &[&OcrPage]) -> Result<()> {
+    ensure!(output.pages.len() == expected.len(), "Correction omitted or added pages");
+    for (page, old) in output.pages.iter().zip(expected) {
+        ensure!(page.number == old.number && page.lines.len() == old.lines.len(), "Correction omitted, added, or reordered page/line IDs");
+        for (line, old) in page.lines.iter().zip(&old.lines) {
+            ensure!(line.id == old.id, "Correction changed or reordered stable OCR line IDs");
+            ensure!(line.text.len() <= 65536 && !line.text.chars().any(|c| c.is_control()), "Corrected line contains control characters or exceeds 64 KB");
+            ensure!(old.text.trim().is_empty() || !line.text.trim().is_empty(), "Correction erased a nonempty OCR line");
+        }
+    }
+    Ok(())
+}
+
+// Explicit helper ensures all metadata keys are required, including nullable keys.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetadataWire {
+    document_date: RequiredNullable,
+    sender: RequiredNullable,
+    recipient: RequiredNullable,
+    document_type: RequiredNullable,
+    subject: RequiredNullable,
+    reference: RequiredNullable,
+    description: String,
+    alternative_descriptions: Vec<String>,
+    classification_terms: Vec<String>,
+    summary: String,
+}
+
+#[derive(Debug)]
+struct RequiredNullable(Option<String>);
+impl<'de> Deserialize<'de> for RequiredNullable {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        // Deserialize through Value rather than Option: missing fields must be errors,
+        // while explicit JSON null remains valid.
+        let value = Value::deserialize(deserializer)?;
+        match value {
+            Value::Null => Ok(Self(None)),
+            Value::String(value) => Ok(Self(Some(value))),
+            _ => Err(serde::de::Error::custom("expected a string or explicit null")),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct StrictMetadata(Metadata);
+impl<'de> Deserialize<'de> for StrictMetadata {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let value = MetadataWire::deserialize(deserializer)?;
+        Ok(Self(Metadata { document_date:value.document_date.0, sender:value.sender.0,
+            recipient:value.recipient.0, document_type:value.document_type.0, subject:value.subject.0,
+            reference:value.reference.0, description:value.description, alternative_descriptions:value.alternative_descriptions,
+            classification_terms:value.classification_terms, summary:value.summary }))
+    }
+}
+
+fn validate_metadata(value: &Metadata) -> Result<()> {
+    ensure!(!value.description.trim().is_empty() && value.description.len() <= 1024, "Metadata needs a nonempty description of at most 1024 bytes");
+    ensure!(value.alternative_descriptions.len() <= 3 && value.classification_terms.len() <= 64 && value.summary.len() <= 4096, "Metadata exceeds field/list limits");
+    if let Some(date) = &value.document_date {
+        let parsed = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").context("Metadata date is invalid")?;
+        ensure!(parsed.format("%Y-%m-%d").to_string() == *date && date.len() == 10, "Metadata date must be YYYY-MM-DD");
+    }
+    let mut alternatives = HashSet::new();
+    alternatives.insert(value.description.trim().to_lowercase());
+    for alternative in &value.alternative_descriptions {
+        ensure!(!alternative.trim().is_empty() && alternatives.insert(alternative.trim().to_lowercase()), "Metadata descriptions are blank or duplicated");
+    }
+    let fields = [&value.sender, &value.recipient, &value.document_type, &value.subject, &value.reference];
+    for text in fields.into_iter().filter_map(Option::as_ref)
+        .chain(std::iter::once(&value.description))
+        .chain(value.alternative_descriptions.iter())
+        .chain(value.classification_terms.iter())
+        .chain(std::iter::once(&value.summary)) {
+        ensure!(text.len() <= 4096 && !text.chars().any(|character| character.is_control()), "Metadata contains oversized text or control characters");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ranking { destinations: Vec<RankedDestination> }
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RankedDestination { directory_id: String, reason: String, new_components: Vec<String> }
+
+fn validate_ranking(value: &Ranking, known: &HashSet<&str>) -> Result<()> {
+    ensure!(value.destinations.len() <= 4, "Model returned more than four destination suggestions");
+    let mut seen = HashSet::new();
+    for destination in &value.destinations {
+        ensure!(known.contains(destination.directory_id.as_str()), "Model fabricated a directory ID");
+        ensure!(!destination.reason.trim().is_empty() && destination.reason.len() <= 1024 && !destination.reason.chars().any(|c| c.is_control()), "Destination has an empty/invalid reason");
+        ensure!(destination.new_components.len() <= 8, "New directory suggestion is too deep");
+        for component in &destination.new_components { validate_component(component)?; }
+        let key = (destination.directory_id.clone(), destination.new_components.iter().map(|component| component.to_lowercase()).collect::<Vec<_>>());
+        ensure!(seen.insert(key), "Model returned duplicate destination suggestions");
+    }
+    Ok(())
+}
+
+fn validate_component(component: &str) -> Result<()> {
+    ensure!(!component.is_empty() && component.len() <= 200 && component != "." && component != ".." &&
+        !component.starts_with(' ') && !component.ends_with([' ', '.']) &&
+        !component.chars().any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c)),
+        "Unsafe new-folder component returned by model");
+    let stem = component.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    ensure!(!matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$") &&
+        !(stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) &&
+          matches!(stem.chars().last(), Some('1'..='9' | '¹' | '²' | '³'))), "Reserved Windows folder name returned by model");
+    // Superscript device-name suffixes occupy more than one byte.
+    for prefix in ["COM", "LPT"] {
+        ensure!(!["¹","²","³"].iter().any(|suffix| stem == format!("{prefix}{suffix}")), "Reserved Windows folder name returned by model");
+    }
+    Ok(())
+}
+
+fn strict_object(properties: Value, required: &[&str]) -> Value {
+    json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+}
+fn string_schema() -> Value { json!({"type":"string"}) }
+fn array_schema(items: Value) -> Value { json!({"type":"array","items":items}) }
+fn correction_schema() -> Value {
+    strict_object(json!({"pages":array_schema(strict_object(json!({
+        "number":{"type":"integer"},"lines":array_schema(strict_object(json!({"id":string_schema(),"text":string_schema()}), &["id","text"]))
+    }), &["number","lines"]))}), &["pages"])
+}
+fn metadata_schema() -> Value {
+    let nullable = json!({"type":["string","null"]});
+    strict_object(json!({
+        "document_date":nullable, "sender":nullable, "recipient":nullable, "document_type":nullable,
+        "subject":nullable, "reference":nullable, "description":string_schema(),
+        "alternative_descriptions":array_schema(string_schema()), "classification_terms":array_schema(string_schema()), "summary":string_schema()
+    }), &["document_date","sender","recipient","document_type","subject","reference","description","alternative_descriptions","classification_terms","summary"])
+}
+fn ranking_schema() -> Value {
+    strict_object(json!({"destinations":array_schema(strict_object(json!({
+        "directory_id":string_schema(),"reason":string_schema(),"new_components":array_schema(string_schema())
+    }), &["directory_id","reason","new_components"]))}), &["destinations"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::OcrLine;
+    use std::net::TcpListener;
+
+    fn sample() -> OcrPage {
+        OcrPage { number: 1, width: 100.0, height: 100.0, original_text: "old 123".into(),
+            lines: vec![OcrLine { id:"p1-l1".into(), text:"EUR 123".into(), bbox:[1.0,1.0,90.0,10.0] }] }
+    }
+    fn server(responses: Vec<String>) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    header.extend_from_slice(&byte);
+                }
+                let headers = String::from_utf8_lossy(&header).to_lowercase();
+                let length = headers.lines().find_map(|line| line.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                let mut body = vec![0;length];
+                stream.read_exact(&mut body).unwrap();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.len(), response).unwrap();
+            }
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn numeric_corrections_preserve_geometry_and_old_evidence() {
+        let response = json!({"done":true,"message":{"content":json!({"pages":[{"number":1,"lines":[{"id":"p1-l1","text":"EUR 789"}]}]}).to_string()}}).to_string();
+        let (url, handle) = server(vec![response]);
+        let mut config = Config::default();
+        config.ollama.base_url = url;
+        config.ollama.analysis_model = "test".into();
+        config.ollama.retries = 0;
+        let root = tempfile::tempdir().unwrap();
+        let client = Ollama::new(&config, root.path()).unwrap();
+        let before = sample();
+        let corrected = client.correct(std::slice::from_ref(&before)).unwrap();
+        assert_eq!(corrected[0].lines[0].text, "EUR 789");
+        assert_eq!(corrected[0].lines[0].bbox, before.lines[0].bbox);
+        assert_eq!(corrected[0].original_text, before.original_text);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_missing_or_reordered_lines() {
+        let page = sample();
+        for output in [
+            json!({"pages":[]}),
+            json!({"pages":[{"number":1,"lines":[]}]}),
+            json!({"pages":[{"number":1,"lines":[{"id":"invented","text":"EUR 789"}]}]}),
+            json!({"pages":[{"number":1,"lines":[{"id":"p1-l1","text":""}]}]}),
+        ] {
+            let output: Correction = serde_json::from_value(output).unwrap();
+            assert!(validate_correction(&output, &[&page]).is_err());
+        }
+    }
+
+    #[test]
+    fn strict_metadata_requires_nullable_keys_and_valid_date() {
+        let missing = json!({"description":"Invoice","alternative_descriptions":[],"classification_terms":[],"summary":""});
+        assert!(serde_json::from_value::<StrictMetadata>(missing).is_err());
+        let mut value = Metadata { description:"Invoice".into(), document_date:Some("2026-02-30".into()), ..Default::default() };
+        assert!(validate_metadata(&value).is_err());
+        value.document_date = Some("2026-12-25".into());
+        assert!(validate_metadata(&value).is_ok());
+    }
+
+    #[test]
+    fn rejects_fabricated_ids_and_windows_components() {
+        let known = HashSet::from(["real"]);
+        let value: Ranking = serde_json::from_value(json!({"destinations":[{"directory_id":"fake","reason":"reason","new_components":[]}]})).unwrap();
+        assert!(validate_ranking(&value, &known).is_err());
+        for name in ["..", ".", "a/b", r"a\b", "C:", "NUL.txt", "COM1", "COM¹", "a.", "a ", "CONOUT$"] {
+            assert!(validate_component(name).is_err(), "{name}");
+        }
+        assert!(validate_component("Kfz-Versicherung").is_ok());
+    }
+
+    #[test]
+    fn unicode_splitting_and_batches_lose_no_text() {
+        let text = "ÄÖÜ Versicherung 123456789 ".repeat(100);
+        let pieces = split_text(&text, 31).unwrap();
+        assert_eq!(pieces.concat(), text);
+        let values = (0..100).map(|page| json!({"page":page,"text":"evidence"})).collect::<Vec<_>>();
+        let batches = pack_values(values.clone(), 150, 2).unwrap();
+        assert!(batches.len() >= 50);
+        assert_eq!(batches.into_iter().flatten().collect::<Vec<_>>(), values);
+    }
+
+    #[test]
+    fn model_discovery_uses_local_mock() {
+        let (url, handle) = server(vec![json!({"models":[{"name":"b"},{"name":"a"},{"name":"b"}]}).to_string()]);
+        let mut config = Config::default();
+        config.ollama.base_url = url;
+        let directory = tempfile::tempdir().unwrap();
+        assert_eq!(Ollama::new(&config, directory.path()).unwrap().models().unwrap(), vec!["a","b"]);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn no_public_cloud_endpoints() {
+        assert!(trusted_ip("127.0.0.1".parse().unwrap()));
+        assert!(trusted_ip("192.168.1.1".parse().unwrap()));
+        assert!(!trusted_ip("8.8.8.8".parse().unwrap()));
+        assert!(!trusted_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn prompt_install_preserves_user_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        initialize_prompts(directory.path()).unwrap();
+        fs::write(directory.path().join("prompts/correction.txt"), "custom").unwrap();
+        initialize_prompts(directory.path()).unwrap();
+        assert_eq!(fs::read_to_string(directory.path().join("prompts/correction.txt")).unwrap(), "custom");
+        assert!(directory.path().join("prompts/metadata.txt").is_file());
+    }
+}

@@ -1,0 +1,411 @@
+//! Portable Windows integration. UI work is delivered through the event channel.
+use anyhow::{Context, Result, bail};
+use std::{
+    io::{Read, Write},
+    net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
+    path::Path,
+    process::Command,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+    },
+    thread,
+    time::Duration,
+};
+use tray_icon::{
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    menu::{Menu, MenuEvent, MenuItem},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayCommand {
+    Open,
+    OpenInbox,
+    Pause,
+    Refresh,
+    Settings,
+    History,
+    Exit,
+}
+
+pub struct TrayHandle {
+    _icon: TrayIcon,
+    pause: MenuItem,
+}
+
+impl TrayHandle {
+    /// Call on the native GUI event-loop thread and keep alive for the app lifetime.
+    pub fn new(sender: Sender<TrayCommand>) -> Result<Self> {
+        let menu = Menu::new();
+        let items = [
+            ("Open Document Inbox", TrayCommand::Open),
+            ("Open Scan Folder", TrayCommand::OpenInbox),
+            ("Pause Monitoring", TrayCommand::Pause),
+            ("Refresh Directory Index", TrayCommand::Refresh),
+            ("Settings", TrayCommand::Settings),
+            ("Processing History", TrayCommand::History),
+            ("Exit", TrayCommand::Exit),
+        ];
+        let mut routes = Vec::new();
+        let mut pause = None;
+        for (text, command) in items {
+            let item = MenuItem::new(text, true, None);
+            menu.append(&item)?;
+            routes.push((item.id().clone(), command.clone()));
+            if command == TrayCommand::Pause {
+                pause = Some(item);
+            }
+        }
+        let menu_sender = sender.clone();
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            if let Some((_, command)) = routes.iter().find(|(id, _)| *id == event.id) {
+                let _ = menu_sender.send(command.clone());
+            }
+        }));
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                let _ = sender.send(TrayCommand::Open);
+            }
+        }));
+        let image =
+            image::load_from_memory(include_bytes!("../assets/scanpilot.png"))?.into_rgba8();
+        let (width, height) = image.dimensions();
+        let icon = Icon::from_rgba(image.into_raw(), width, height)?;
+        let icon = TrayIconBuilder::new()
+            .with_tooltip("ScanPilot")
+            .with_icon(icon)
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .build()?;
+        Ok(Self {
+            _icon: icon,
+            pause: pause.context("Missing pause menu item")?,
+        })
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.pause.set_text(if paused {
+            "Resume Monitoring"
+        } else {
+            "Pause Monitoring"
+        });
+    }
+}
+
+/// A loopback listener owns the instance lock. No network interface is exposed.
+/// Only focus/document commands are accepted; IPC cannot move files or run commands.
+pub struct SingleInstance {
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl SingleInstance {
+    pub fn acquire() -> Result<Option<Self>> {
+        Self::acquire_with_activation(activation_from_args())
+    }
+
+    pub fn acquire_with_activation(document: Option<String>) -> Result<Option<Self>> {
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 47639);
+        let listener = match TcpListener::bind(address) {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                let mut stream = TcpStream::connect_timeout(&address.into(), Duration::from_secs(2))
+                    .context("ScanPilot activation port is occupied, but the existing instance is unreachable")?;
+                stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+                let request = document.map_or_else(|| "OPEN".to_owned(), |id| format!("DOC:{id}"));
+                stream.write_all(request.as_bytes())?;
+                stream.shutdown(std::net::Shutdown::Write)?;
+                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut reply = [0; 2];
+                stream
+                    .read_exact(&mut reply)
+                    .context("Port is occupied by a non-ScanPilot application")?;
+                if &reply != b"OK" {
+                    bail!("Unexpected application on ScanPilot activation port");
+                }
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        listener.set_nonblocking(true)?;
+        if let Some(id) = document {
+            enqueue_activation(id);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = stop.clone();
+        let worker = thread::spawn(move || {
+            while !shutdown.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                        let mut bytes = Vec::new();
+                        if (&mut stream).take(257).read_to_end(&mut bytes).is_err() {
+                            continue;
+                        }
+                        let command = match std::str::from_utf8(&bytes) {
+                            Ok("OPEN") => Some(String::new()),
+                            Ok(request) => request
+                                .strip_prefix("DOC:")
+                                .filter(|id| valid_id(id))
+                                .map(str::to_owned),
+                            _ => None,
+                        };
+                        if let Some(command) = command {
+                            enqueue_activation(command);
+                            let _ = stream.write_all(b"OK");
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(100))
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Some(Self {
+            stop,
+            worker: Some(worker),
+        }))
+    }
+}
+
+static ACTIVATIONS: OnceLock<Mutex<std::collections::VecDeque<String>>> = OnceLock::new();
+
+fn enqueue_activation(id: String) {
+    if let Ok(mut queue) = ACTIVATIONS.get_or_init(Mutex::default).lock() {
+        if queue.len() < 32 {
+            queue.push_back(id);
+        }
+    }
+}
+
+/// Poll from the UI update loop. Empty string means focus only; otherwise document ID.
+pub fn take_activation() -> Option<String> {
+    ACTIVATIONS
+        .get_or_init(Mutex::default)
+        .lock()
+        .ok()?
+        .pop_front()
+}
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn activation_from_args() -> Option<String> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    args.iter()
+        .find_map(|arg| {
+            arg.strip_prefix("scanpilot://document/")
+                .map(|id| id.trim_end_matches('/'))
+                .filter(|id| valid_id(id))
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            args.windows(2)
+                .find(|pair| pair[0] == "--document")
+                .map(|pair| pair[1].clone())
+                .filter(|id| valid_id(id))
+        })
+}
+
+pub fn set_autostart(enabled: bool, exe: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use winreg::{RegKey, enums::*};
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+            .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")?;
+        if enabled {
+            let exe = exe.canonicalize()?;
+            key.set_value("ScanPilot", &format!("\"{}\" --minimized", exe.display()))?;
+        } else if let Err(error) = key.delete_value("ScanPilot") {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (enabled, exe);
+        bail!("Autostart requires Windows");
+    }
+}
+
+pub fn open_file(path: &Path) -> Result<()> {
+    if !path.is_file() {
+        bail!("File does not exist: {}", path.display());
+    }
+    open_explorer(path)
+}
+
+pub fn open_folder(path: &Path) -> Result<()> {
+    if !path.is_dir() {
+        bail!("Folder does not exist: {}", path.display());
+    }
+    open_explorer(path)
+}
+
+fn open_explorer(path: &Path) -> Result<()> {
+    let path = path.canonicalize()?;
+    // Explorer handles the native extended-length prefix poorly.
+    let text = path.to_string_lossy();
+    let argument = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    Command::new(windows_program("explorer.exe"))
+        .arg(argument)
+        .spawn()?;
+    Ok(())
+}
+
+fn windows_program(name: &str) -> std::path::PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| r"C:\Windows".into())
+        .join(name)
+}
+
+fn powershell_encoded(script: &str) -> String {
+    const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut result = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let bits = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        result.push(BASE64[((bits >> 18) & 63) as usize] as char);
+        result.push(BASE64[((bits >> 12) & 63) as usize] as char);
+        result.push(if chunk.len() > 1 {
+            BASE64[((bits >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        result.push(if chunk.len() > 2 {
+            BASE64[(bits & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    result
+}
+
+/// Registers per-user portable identity/protocol. Moving the executable requires re-registration.
+pub fn register_notifications(exe: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use winreg::{RegKey, enums::*};
+        let user = RegKey::predef(HKEY_CURRENT_USER);
+        let (identity, _) =
+            user.create_subkey(r"Software\Classes\AppUserModelId\ScanPilot.Desktop")?;
+        identity.set_value("DisplayName", &"ScanPilot")?;
+        identity.set_value("IconUri", &exe.to_string_lossy().as_ref())?;
+        identity.set_value("ShowInSettings", &1u32)?;
+        let (protocol, _) = user.create_subkey(r"Software\Classes\scanpilot")?;
+        protocol.set_value("", &"URL:ScanPilot document")?;
+        protocol.set_value("URL Protocol", &"")?;
+        let (command, _) = protocol.create_subkey(r"shell\open\command")?;
+        command.set_value("", &format!("\"{}\" \"%1\"", exe.display()))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe;
+        bail!("Notifications require Windows");
+    }
+}
+
+/// Genuine WinRT toast. Static PowerShell code reads data exclusively from environment
+/// variables and XML-escapes it. Spawned on a worker; never waits on the GUI thread.
+pub fn notify(_app_dir: &Path, document_id: &str, title: &str, body: &str) -> Result<()> {
+    if !document_id.is_empty() && !valid_id(document_id) {
+        bail!("Invalid document notification ID");
+    }
+    register_notifications(&std::env::current_exe()?)?;
+    const SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null
+$title = [Security.SecurityElement]::Escape($env:SCANPILOT_TOAST_TITLE)
+$body = [Security.SecurityElement]::Escape($env:SCANPILOT_TOAST_BODY)
+$uri = 'scanpilot://open'
+if ($env:SCANPILOT_TOAST_ID) { $uri = 'scanpilot://document/' + $env:SCANPILOT_TOAST_ID }
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+$xml.LoadXml('<toast activationType="protocol" launch="' + $uri + '"><visual><binding template="ToastGeneric"><text>' + $title + '</text><text>' + $body + '</text></binding></visual><actions><action content="Review" activationType="protocol" arguments="' + $uri + '"/></actions></toast>')
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('ScanPilot.Desktop').Show($toast)
+"#;
+    let title: String = title.chars().take(256).collect();
+    let body: String = body.chars().take(2048).collect();
+    let id = document_id.to_owned();
+    thread::spawn(move || {
+        let mut command = Command::new(windows_program(
+            r"System32\WindowsPowerShell\v1.0\powershell.exe",
+        ));
+        command
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-EncodedCommand",
+            ])
+            .arg(powershell_encoded(SCRIPT))
+            .env("SCANPILOT_TOAST_TITLE", title)
+            .env("SCANPILOT_TOAST_BODY", body)
+            .env("SCANPILOT_TOAST_ID", id);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        match command.output() {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => tracing::warn!(
+                "Windows toast failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(error) => tracing::warn!("Cannot launch Windows toast helper: {error}"),
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn activation_ids_cannot_inject_commands_or_xml() {
+        assert!(valid_id("d33beab1-72df-4c79-a3f0-56a47ddf305b"));
+        for bad in ["", "../file", "x&y", "x\"y", "x;y", "a b", "a\nb"] {
+            assert!(!valid_id(bad));
+        }
+    }
+
+    #[test]
+    fn static_powershell_is_utf16le_base64() {
+        assert_eq!(powershell_encoded(""), "");
+        assert_eq!(powershell_encoded("A"), "QQA=");
+        assert_eq!(powershell_encoded("AB"), "QQBCAA==");
+        assert_eq!(powershell_encoded("ABC"), "QQBCAEMA");
+    }
+}

@@ -1,0 +1,91 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Metadata {
+    pub document_date: Option<String>,
+    pub sender: Option<String>,
+    pub recipient: Option<String>,
+    pub document_type: Option<String>,
+    pub subject: Option<String>,
+    pub reference: Option<String>,
+    pub description: String,
+    #[serde(default)]
+    pub alternative_descriptions: Vec<String>,
+    #[serde(default)]
+    pub classification_terms: Vec<String>,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Destination {
+    pub directory_id: String,
+    pub path: String,
+    pub reason: String,
+    #[serde(default)]
+    pub new_components: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OcrLine {
+    pub id: String,
+    pub text: String,
+    pub bbox: [f32; 4],
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OcrPage {
+    pub number: usize,
+    pub width: f32,
+    pub height: f32,
+    pub original_text: String,
+    pub lines: Vec<OcrLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Document {
+    pub id: String,
+    pub original_name: String,
+    pub path: String,
+    pub original_hash: String,
+    pub current_hash: String,
+    pub fallback_date: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub pages: Vec<OcrPage>,
+    pub corrected_pages: Vec<OcrPage>,
+    pub metadata: Option<Metadata>,
+    pub names: Vec<String>,
+    pub destinations: Vec<Destination>,
+    pub duplicate_paths: Vec<String>,
+    pub attempts: u32,
+    pub retry_after: i64,
+    pub modified_at: i64,
+}
+
+impl Document {
+    pub fn new(path: &std::path::Path, hash: String) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            original_name: path.file_name().unwrap_or_default().to_string_lossy().into(),
+            path: path.to_string_lossy().into(),
+            original_hash: hash.clone(), current_hash: hash,
+            fallback_date: chrono::Local::now().format("%Y-%m-%d").to_string(),
+            status: "queued".into(), error: None, pages: vec![], corrected_pages: vec![],
+            metadata: None, names: vec![], destinations: vec![], duplicate_paths: vec![],
+            attempts: 0, retry_after: 0, modified_at: chrono::Utc::now().timestamp(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Operation {
+    pub id: String,
+    pub document_id: String,
+    pub kind: String,
+    pub source: String,
+    pub destination: String,
+    pub hash: String,
+    pub status: String,
+    pub timestamp: String,
+}

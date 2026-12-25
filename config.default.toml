@@ -1,0 +1,66 @@
+schema_version = 1
+
+[general]
+autostart = false
+start_minimized = true
+minimize_to_tray = true
+close_to_tray = true
+theme = "system"
+setup_complete = false
+
+[inbox]
+path = ''
+process_existing = true
+recursive = false
+settle_seconds = 3
+
+[archive]
+roots = []
+excluded_paths = []
+allow_new_directory_suggestions = true
+candidate_limit = 20
+use_embeddings = false
+refresh_seconds = 300
+hash_scan_enabled = false
+
+[ollama]
+base_url = "http://localhost:11434"
+analysis_model = ""
+correction_model = ""
+embedding_model = ""
+timeout_seconds = 180
+max_concurrent_requests = 1
+context_tokens = 30000
+temperature = 0.1
+retries = 2
+executable = ''
+model_directory = ''
+
+[ocr]
+mode = "always"
+dpi = 300
+languages = ["deu", "eng"]
+llm_correction = true
+replace_pdf_text_layer = false
+max_pages = 500
+max_pdf_mb = 250
+process_timeout_seconds = 600
+page_batch_size = 4
+
+[naming]
+template = "{date} {description}"
+date_format = "yyyy-MM-dd"
+max_filename_chars = 79
+alternative_count = 3
+
+[notifications]
+enabled = true
+on_rename = true
+on_error = true
+on_duplicate = true
+
+[advanced]
+reconcile_seconds = 30
+max_retries = 5
+log_level = "info"
+log_retention_days = 14
