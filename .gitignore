@@ -3,6 +3,7 @@
 /dist/
 /config.toml
 /state.db*
+/embeddings.db*
 /logs/
 /work/
 *.zip

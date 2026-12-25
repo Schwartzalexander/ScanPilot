@@ -15,10 +15,18 @@ use std::{
 };
 
 pub fn run(app_dir: PathBuf, config: Config, engine: EngineHandle) -> Result<()> {
+    let screenshot_output = screenshot_argument(&std::env::args().collect::<Vec<_>>())?;
+    let icon = image::load_from_memory(include_bytes!("../assets/scanpilot.png"))?.into_rgba8();
+    let icon = egui::IconData {
+        width: icon.width(),
+        height: icon.height(),
+        rgba: icon.into_raw(),
+    };
     let options = eframe::NativeOptions {
         persistence_path: Some(app_dir.join("window.ron")),
         viewport: egui::ViewportBuilder::default()
             .with_title("ScanPilot")
+            .with_icon(icon)
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([760.0, 520.0]),
         ..Default::default()
@@ -26,7 +34,15 @@ pub fn run(app_dir: PathBuf, config: Config, engine: EngineHandle) -> Result<()>
     eframe::run_native(
         "ScanPilot",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, app_dir, config, engine)))),
+        Box::new(move |cc| {
+            Ok(Box::new(App::new(
+                cc,
+                app_dir,
+                config,
+                engine,
+                screenshot_output,
+            )))
+        }),
     )
     .map_err(|error| anyhow::anyhow!("{error}"))
 }
@@ -84,6 +100,8 @@ struct App {
     plan_filing: bool,
     dropped: Vec<PathBuf>,
     copy_import: bool,
+    recycle_target: Option<Document>,
+    recycle_acknowledged: bool,
     test_result: Option<Document>,
     test_busy: bool,
     page: usize,
@@ -95,11 +113,15 @@ struct App {
     exit_requested: bool,
     exit_started: bool,
     first_frame: bool,
+    activation_requested: bool,
     prompt_index: usize,
     prompt_text: String,
     prompt_loaded: bool,
     inbox_width: f32,
     details_width: f32,
+    screenshot_output: Option<PathBuf>,
+    screenshot_frames: usize,
+    screenshot_requested: bool,
 }
 
 impl App {
@@ -108,6 +130,7 @@ impl App {
         app_dir: PathBuf,
         config: Config,
         engine: EngineHandle,
+        screenshot_output: Option<PathBuf>,
     ) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let (tx, tray_events) = mpsc::channel();
@@ -158,6 +181,8 @@ impl App {
             plan_filing: false,
             dropped: vec![],
             copy_import: false,
+            recycle_target: None,
+            recycle_acknowledged: false,
             test_result: None,
             test_busy: false,
             page: 0,
@@ -169,15 +194,23 @@ impl App {
             exit_requested: false,
             exit_started: false,
             first_frame: true,
+            activation_requested: crate::platform::activation_from_args().is_some()
+                || screenshot_output.is_some(),
             prompt_index: 0,
             prompt_text: String::new(),
             prompt_loaded: false,
             inbox_width: width("inbox_width", 320.0),
             details_width: width("details_width", 440.0),
+            screenshot_output,
+            screenshot_frames: 0,
+            screenshot_requested: false,
         }
     }
 
     fn send(&mut self, command: Command) {
+        if self.exit_started && !matches!(command, Command::Exit) {
+            return;
+        }
         if self.engine.sender.send(command).is_err() {
             self.errors
                 .push("Background worker is no longer available.".into());
@@ -185,10 +218,17 @@ impl App {
     }
 
     fn open(path: impl AsRef<Path>) {
-        // The path is passed as one literal argument, never interpreted as a shell command.
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(path.as_ref())
-            .spawn();
+        let path = path.as_ref();
+        // The native helper handles extended-length canonical Windows prefixes
+        // and passes one literal argument, never a shell command.
+        let result = if path.is_dir() {
+            crate::platform::open_folder(path)
+        } else {
+            crate::platform::open_file(path)
+        };
+        if let Err(error) = result {
+            tracing::warn!("Cannot open selected path: {error:#}");
+        }
     }
 
     fn reveal(ctx: &egui::Context) {
@@ -285,6 +325,7 @@ impl App {
         while let Ok(command) = self.tray_events.try_recv() {
             match command {
                 TrayCommand::Open => {
+                    self.activation_requested = true;
                     Self::reveal(ctx);
                     self.view = View::Inbox;
                 }
@@ -292,10 +333,12 @@ impl App {
                 TrayCommand::Pause => self.send(Command::Pause(!self.paused)),
                 TrayCommand::Refresh => self.send(Command::Refresh),
                 TrayCommand::Settings => {
+                    self.activation_requested = true;
                     self.begin_settings();
                     Self::reveal(ctx);
                 }
                 TrayCommand::History => {
+                    self.activation_requested = true;
                     self.view = View::History;
                     Self::reveal(ctx);
                 }
@@ -303,6 +346,7 @@ impl App {
             }
         }
         while let Some(document) = crate::platform::take_activation() {
+            self.activation_requested = true;
             Self::reveal(ctx);
             self.view = View::Inbox;
             if !document.is_empty() {
@@ -321,6 +365,44 @@ impl App {
             self.exit_started = true;
             self.status = "Stopping worker safely…".into();
             self.send(Command::Exit);
+        }
+    }
+
+    fn diagnostic_screenshot(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.screenshot_output.clone() else {
+            return;
+        };
+        let screenshot = ctx.input(|input| {
+            input.events.iter().find_map(|event| {
+                if let egui::Event::Screenshot {
+                    viewport_id, image, ..
+                } = event
+                    && *viewport_id == egui::ViewportId::ROOT
+                {
+                    Some(image.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(image) = screenshot {
+            match save_diagnostic_screenshot(&path, &image) {
+                Ok(()) => tracing::info!("Diagnostic GUI screenshot saved to {}", path.display()),
+                Err(error) => {
+                    tracing::error!("Diagnostic GUI screenshot failed: {error:#}");
+                    self.errors
+                        .push(format!("Diagnostic screenshot failed: {error:#}"));
+                }
+            }
+            self.screenshot_output = None;
+            self.request_exit();
+        } else if !self.screenshot_requested {
+            self.screenshot_frames += 1;
+            ctx.request_repaint();
+            if self.screenshot_frames >= 8 {
+                self.screenshot_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            }
         }
     }
 
@@ -392,7 +474,9 @@ impl App {
                     .iter()
                     .filter(|d| d.status == "ready_to_file")
                     .count();
-                ui.label(if self.paused {
+                ui.label(if !self.config.general.setup_complete {
+                    "Setup required — monitoring disabled"
+                } else if self.paused {
                     "Monitoring paused"
                 } else {
                     "Monitoring active"
@@ -551,13 +635,12 @@ impl App {
                                 .selectable_label(self.focused.as_ref() == Some(&doc.id), label)
                                 .on_hover_text(&doc.path)
                                 .clicked()
+                                && self.focused.as_ref() != Some(&doc.id)
                             {
-                                if self.focused.as_ref() != Some(&doc.id) {
-                                    self.focused = Some(doc.id.clone());
-                                    self.page = 0;
-                                    self.preview_key = None;
-                                    self.preview_image = None;
-                                }
+                                self.focused = Some(doc.id.clone());
+                                self.page = 0;
+                                self.preview_key = None;
+                                self.preview_image = None;
                             }
                         });
                         if let Some(error) = &doc.error {
@@ -593,8 +676,9 @@ impl App {
             if let Some(error) = &doc.error { ui.colored_label(egui::Color32::LIGHT_RED, error); }
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Open PDF").clicked() { Self::open(&doc.path); }
-                if ui.button("Open containing folder").clicked() {
-                    if let Some(parent) = Path::new(&doc.path).parent() { Self::open(parent); }
+                if ui.button("Open containing folder").clicked()
+                    && let Some(parent) = Path::new(&doc.path).parent() {
+                    Self::open(parent);
                 }
                 if !test {
                     if ui.button("Retry").clicked() { self.send(Command::Retry(doc.id.clone())); }
@@ -623,14 +707,13 @@ impl App {
                 }
                 ui.small(&destination.reason);
             }
-            if ui.button("Choose existing folder…").clicked() {
-                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+            if ui.button("Choose existing folder…").clicked()
+                && let Some(path) = rfd::FileDialog::new().pick_folder() {
                     choice.destination = Some(Destination {
                         directory_id: String::new(), path: path.to_string_lossy().into(),
                         reason: "Explicit manual folder selection".into(), new_components: vec![],
                     });
                     choice.approve_new = false;
-                }
             }
             if let Some(destination) = choice.destination.clone() {
                 ui.label(format!("Selected: {}", destination.path));
@@ -660,9 +743,20 @@ impl App {
             if !doc.duplicate_paths.is_empty() {
                 ui.collapsing("Duplicate matches", |ui| {
                     for path in &doc.duplicate_paths {
-                        if ui.link(path).clicked() { Self::open(path); }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(path);
+                            if ui.button("Open match").clicked() { Self::open(path); }
+                            if ui.button("Compare externally").clicked() {
+                                Self::open(&doc.path);
+                                Self::open(path);
+                            }
+                        });
                     }
-                    ui.small("Hash equality detects identical bytes only. No deletion is performed.");
+                    ui.small("Hash equality detects identical bytes only. Compare opens this PDF and the selected match in your external viewer.");
+                    if !test && doc.status == "duplicate" && ui.button("Move this inbox duplicate to Recycle Bin…").clicked() {
+                        self.recycle_target = Some(doc.clone());
+                        self.recycle_acknowledged = false;
+                    }
                 });
             }
             ui.separator();
@@ -924,6 +1018,13 @@ impl App {
                         if ui.button("Undo").clicked() {
                             self.send(Command::Undo(operation.id.clone()));
                         }
+                        if ui.button("Recover to…").on_hover_text("Choose an unoccupied recovery filename when the original undo path is occupied. No files are overwritten.").clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .set_file_name(Path::new(&operation.source).file_name().unwrap_or_default().to_string_lossy())
+                                .add_filter("PDF", &["pdf"]).save_file()
+                        {
+                            self.send(Command::UndoTo { operation_id: operation.id.clone(), path });
+                        }
                     });
                 });
             }
@@ -932,7 +1033,7 @@ impl App {
 
     fn test_toolbar(&mut self, ui: &mut egui::Ui) {
         ui.heading("Non-destructive test mode");
-        ui.label("Uses saved settings. Never renames, moves, rewrites or creates archive folders.");
+        ui.label("Never renames, moves, rewrites or creates archive folders. Use Settings to test an unsaved draft.");
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -940,15 +1041,13 @@ impl App {
                     egui::Button::new("Select sample PDF and test…"),
                 )
                 .clicked()
-            {
-                if let Some(path) = rfd::FileDialog::new()
+                && let Some(path) = rfd::FileDialog::new()
                     .add_filter("PDF", &["pdf"])
                     .pick_file()
-                {
-                    self.test_busy = true;
-                    self.test_result = None;
-                    self.send(Command::Test(path));
-                }
+            {
+                self.test_busy = true;
+                self.test_result = None;
+                self.send(Command::Test(path));
             }
             if self.test_busy {
                 ui.spinner();
@@ -1026,6 +1125,42 @@ impl App {
         }
     }
 
+    fn recycle_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(document) = self.recycle_target.clone() else {
+            return;
+        };
+        let mut confirm = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("recycle-confirmation")).show(ctx, |ui| {
+            ui.set_max_width(640.0);
+            ui.heading("Confirm removal of inbox duplicate");
+            ui.colored_label(egui::Color32::LIGHT_RED, "This removes the selected PDF from your inbox and sends it to the Windows Recycle Bin.");
+            ui.label("Only this file will be removed:");
+            ui.monospace(&document.path);
+            ui.label("These matching files will NOT be removed:");
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                for path in &document.duplicate_paths { ui.monospace(path); }
+            });
+            ui.small("The engine rechecks the file hash, inbox containment, and a surviving duplicate before removal. Restoring from the Windows Recycle Bin is separate from application Undo.");
+            ui.checkbox(&mut self.recycle_acknowledged, "I reviewed the paths and explicitly approve recycling this inbox file.");
+            ui.horizontal(|ui| {
+                cancel = ui.button("Cancel — keep file").clicked();
+                confirm = ui.add_enabled(
+                    self.recycle_acknowledged && !self.exit_started,
+                    egui::Button::new("Confirm: move to Recycle Bin").fill(egui::Color32::from_rgb(130, 35, 35)),
+                ).clicked();
+            });
+        });
+        if confirm {
+            self.send(Command::Recycle { id: document.id });
+            self.recycle_target = None;
+            self.recycle_acknowledged = false;
+        } else if cancel || modal.should_close() {
+            self.recycle_target = None;
+            self.recycle_acknowledged = false;
+        }
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.settings {
             return;
@@ -1041,13 +1176,11 @@ impl App {
                     ui.colored_label(egui::Color32::YELLOW, "Monitoring is gated until setup is completed. Choose an inbox, archive roots and an installed Ollama model.");
                 }
                 ui.horizontal(|ui| {
-                    if ui.selectable_label(!self.raw_editor, "Categorized settings").clicked() {
-                        if self.raw_editor {
+                    if ui.selectable_label(!self.raw_editor, "Categorized settings").clicked() && self.raw_editor {
                             match toml::from_str::<Config>(&self.raw_config) {
                                 Ok(config) => { self.draft = config; self.raw_editor = false; }
                                 Err(error) => self.errors.push(format!("Invalid TOML: {error}")),
                             }
-                        }
                     }
                     if ui.selectable_label(self.raw_editor, "Full TOML editor").clicked() {
                         self.raw_config = toml::to_string_pretty(&self.draft).unwrap_or_default();
@@ -1075,6 +1208,21 @@ impl App {
                     cancel = ui.button("Cancel").clicked();
                     ui.small("Settings apply to future jobs. Existing jobs retain their safe stage boundaries.");
                 });
+                if ui.add_enabled(!self.test_busy, egui::Button::new("Test draft with sample PDF…")).clicked() {
+                    let candidate = validated_test_config(&self.draft, self.raw_editor.then_some(self.raw_config.as_str()));
+                    match candidate {
+                        Ok(config) => {
+                            if let Some(path) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_file() {
+                                self.test_busy = true;
+                                self.test_result = None;
+                                self.send(Command::TestWithConfig { path, config });
+                                self.view = View::Test;
+                                self.settings = false;
+                            }
+                        }
+                        Err(error) => self.errors.push(format!("Invalid draft settings: {error:#}")),
+                    }
+                }
                 if save {
                     let candidate = if self.raw_editor { toml::from_str::<Config>(&self.raw_config).map_err(|e| e.to_string()) } else { Ok(self.draft.clone()) };
                     match candidate {
@@ -1157,13 +1305,12 @@ impl App {
                 );
                 ui.horizontal(|ui| {
                     ui.label("Ollama executable");
-                    if ui.button("Choose executable…").clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
+                    if ui.button("Choose executable…").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
                             .add_filter("Executable", &["exe"])
                             .pick_file()
-                        {
-                            self.draft.ollama.executable = path;
-                        }
+                    {
+                        self.draft.ollama.executable = path;
                     }
                 });
             }
@@ -1324,10 +1471,11 @@ impl eframe::App for App {
         }
         if self.first_frame {
             self.first_frame = false;
-            if self.config.general.setup_complete
-                && self.config.general.start_minimized
-                && self._tray.is_some()
-            {
+            if should_start_hidden(
+                &self.config,
+                self._tray.is_some(),
+                self.activation_requested,
+            ) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
         }
@@ -1404,6 +1552,19 @@ impl eframe::App for App {
         self.settings_window(ctx);
         self.plan_window(ctx);
         self.import_window(ctx);
+        if self.exit_started && !self.exit_requested {
+            egui::Modal::new(egui::Id::new("safe-shutdown")).show(ctx, |ui| {
+                ui.heading("Stopping ScanPilot safely");
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Waiting for the worker to finish/checkpoint current work…");
+                });
+                ui.small("The window will close automatically when shutdown is complete.");
+            });
+        } else {
+            self.recycle_confirmation(ctx);
+        }
+        self.diagnostic_screenshot(ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1429,10 +1590,10 @@ fn folder_field(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) {
         if ui.text_edit_singleline(&mut text).changed() {
             *path = text.into();
         }
-        if ui.button("Browse…").clicked() {
-            if let Some(selected) = rfd::FileDialog::new().pick_folder() {
-                *path = selected;
-            }
+        if ui.button("Browse…").clicked()
+            && let Some(selected) = rfd::FileDialog::new().pick_folder()
+        {
+            *path = selected;
         }
     });
 }
@@ -1456,12 +1617,11 @@ fn path_list(ui: &mut egui::Ui, label: &str, paths: &mut Vec<PathBuf>) {
     if let Some(index) = remove {
         paths.remove(index);
     }
-    if ui.button(format!("Add {label}…")).clicked() {
-        if let Some(path) = rfd::FileDialog::new().pick_folder() {
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
+    if ui.button(format!("Add {label}…")).clicked()
+        && let Some(path) = rfd::FileDialog::new().pick_folder()
+        && !paths.contains(&path)
+    {
+        paths.push(path);
     }
 }
 
@@ -1539,9 +1699,121 @@ fn default_prompt(index: usize) -> &'static str {
     }
 }
 
+fn should_start_hidden(config: &Config, tray_available: bool, activation_requested: bool) -> bool {
+    config.general.setup_complete
+        && config.general.start_minimized
+        && tray_available
+        && !activation_requested
+}
+
+fn validated_test_config(draft: &Config, raw: Option<&str>) -> Result<Config> {
+    let config = match raw {
+        Some(raw) => toml::from_str::<Config>(raw)?,
+        None => draft.clone(),
+    };
+    config.validate()?;
+    Ok(config)
+}
+
+fn screenshot_argument(args: &[String]) -> Result<Option<PathBuf>> {
+    let Some(index) = args.iter().position(|arg| arg == "--screenshot-output") else {
+        return Ok(None);
+    };
+    let path = args.get(index + 1).ok_or_else(|| {
+        anyhow::anyhow!("--screenshot-output requires an absolute PNG output path")
+    })?;
+    let path = PathBuf::from(path);
+    anyhow::ensure!(
+        path.is_absolute(),
+        "--screenshot-output must be an absolute path"
+    );
+    Ok(Some(path))
+}
+
+fn save_diagnostic_screenshot(path: &Path, image: &egui::ColorImage) -> Result<()> {
+    let pixels: Vec<u8> = image
+        .pixels
+        .iter()
+        .flat_map(|pixel| pixel.to_array())
+        .collect();
+    image::save_buffer_with_format(
+        path,
+        &pixels,
+        u32::try_from(image.size[0])?,
+        u32::try_from(image.size[1])?,
+        image::ColorType::Rgba8,
+        image::ImageFormat::Png,
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_capture_is_opt_in_and_requires_an_absolute_path() {
+        assert!(
+            screenshot_argument(&["scanpilot".into()])
+                .unwrap()
+                .is_none()
+        );
+        assert!(screenshot_argument(&["scanpilot".into(), "--screenshot-output".into()]).is_err());
+        assert!(
+            screenshot_argument(&[
+                "scanpilot".into(),
+                "--screenshot-output".into(),
+                "relative.png".into()
+            ])
+            .is_err()
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("rendered.png");
+        let parsed = screenshot_argument(&[
+            "scanpilot".into(),
+            "--screenshot-output".into(),
+            output.to_string_lossy().into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.as_deref(), Some(output.as_path()));
+        save_diagnostic_screenshot(
+            &output,
+            &egui::ColorImage::filled([3, 2], egui::Color32::RED),
+        )
+        .unwrap();
+        let image = image::open(&output).unwrap().into_rgba8();
+        assert_eq!(image.dimensions(), (3, 2));
+        assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn testing_a_draft_does_not_complete_setup_or_mutate_saved_settings() {
+        let saved = Config::default();
+        let mut draft = saved.clone();
+        draft.ocr.dpi = 400;
+        let validated = validated_test_config(&draft, None).unwrap();
+        assert_eq!(validated.ocr.dpi, 400);
+        assert!(!validated.general.setup_complete);
+        assert_eq!(saved.ocr.dpi, 300);
+        let raw = toml::to_string(&draft).unwrap();
+        assert_eq!(
+            validated_test_config(&saved, Some(&raw)).unwrap().ocr.dpi,
+            400
+        );
+        assert!(validated_test_config(&draft, Some("invalid = [")).is_err());
+    }
+
+    #[test]
+    fn cold_activation_overrides_start_minimized() {
+        let mut config = Config::default();
+        config.general.setup_complete = true;
+        config.general.start_minimized = true;
+        assert!(should_start_hidden(&config, true, false));
+        assert!(!should_start_hidden(&config, true, true));
+        assert!(!should_start_hidden(&config, false, false));
+        config.general.setup_complete = false;
+        assert!(!should_start_hidden(&config, true, false));
+    }
 
     #[test]
     fn prompt_resets_match_engine_defaults() {

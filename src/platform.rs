@@ -100,9 +100,11 @@ impl TrayHandle {
     }
 }
 
-/// A loopback listener owns the instance lock. No network interface is exposed.
+/// A named Windows mutex and loopback listener own the instance lifetime.
 /// Only focus/document commands are accepted; IPC cannot move files or run commands.
 pub struct SingleInstance {
+    #[cfg(windows)]
+    _mutex: Option<InstanceMutex>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -113,14 +115,27 @@ impl SingleInstance {
     }
 
     pub fn acquire_with_activation(document: Option<String>) -> Result<Option<Self>> {
+        #[cfg(windows)]
+        let mutex = InstanceMutex::create()?;
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 47639);
+        let mut instance = Self::acquire_at_address(document, address)?;
+        #[cfg(windows)]
+        if let Some(instance) = instance.as_mut() {
+            instance._mutex = Some(mutex);
+        }
+        Ok(instance)
+    }
+
+    fn acquire_at_address(document: Option<String>, address: SocketAddrV4) -> Result<Option<Self>> {
         let listener = match TcpListener::bind(address) {
             Ok(listener) => listener,
             Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
                 let mut stream = TcpStream::connect_timeout(&address.into(), Duration::from_secs(2))
                     .context("ScanPilot activation port is occupied, but the existing instance is unreachable")?;
                 stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-                let request = document.map_or_else(|| "OPEN".to_owned(), |id| format!("DOC:{id}"));
+                let request = document
+                    .filter(|id| !id.is_empty())
+                    .map_or_else(|| "OPEN".to_owned(), |id| format!("DOC:{id}"));
                 stream.write_all(request.as_bytes())?;
                 stream.shutdown(std::net::Shutdown::Write)?;
                 stream.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -172,19 +187,60 @@ impl SingleInstance {
             }
         });
         Ok(Some(Self {
+            #[cfg(windows)]
+            _mutex: None,
             stop,
             worker: Some(worker),
         }))
     }
 }
 
+#[cfg(windows)]
+struct InstanceMutex(isize);
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateMutexW(
+        attributes: *const std::ffi::c_void,
+        initial_owner: i32,
+        name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+#[cfg(windows)]
+impl InstanceMutex {
+    fn create() -> Result<Self> {
+        let name: Vec<u16> = "Local\\ScanPilot.Desktop.Instance"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: name is NUL-terminated and lives through this call; null security
+        // attributes request the current user's default security descriptor.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error())
+                .context("Create ScanPilot single-instance mutex");
+        }
+        Ok(Self(handle as isize))
+    }
+}
+#[cfg(windows)]
+impl Drop for InstanceMutex {
+    fn drop(&mut self) {
+        // SAFETY: this RAII object owns exactly one live kernel handle.
+        unsafe {
+            CloseHandle(self.0 as *mut std::ffi::c_void);
+        }
+    }
+}
+
 static ACTIVATIONS: OnceLock<Mutex<std::collections::VecDeque<String>>> = OnceLock::new();
 
 fn enqueue_activation(id: String) {
-    if let Ok(mut queue) = ACTIVATIONS.get_or_init(Mutex::default).lock() {
-        if queue.len() < 32 {
-            queue.push_back(id);
-        }
+    if let Ok(mut queue) = ACTIVATIONS.get_or_init(Mutex::default).lock()
+        && queue.len() < 32
+    {
+        queue.push_back(id);
     }
 }
 
@@ -229,6 +285,13 @@ pub fn activation_from_args() -> Option<String> {
                 .map(|pair| pair[1].clone())
                 .filter(|id| valid_id(id))
         })
+        .or_else(|| {
+            args.iter()
+                .any(|arg| {
+                    arg == "scanpilot://open" || arg == "scanpilot://open/" || arg == "--open"
+                })
+                .then(String::new)
+        })
 }
 
 pub fn set_autostart(enabled: bool, exe: &Path) -> Result<()> {
@@ -240,10 +303,10 @@ pub fn set_autostart(enabled: bool, exe: &Path) -> Result<()> {
         if enabled {
             let exe = exe.canonicalize()?;
             key.set_value("ScanPilot", &format!("\"{}\" --minimized", exe.display()))?;
-        } else if let Err(error) = key.delete_value("ScanPilot") {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                return Err(error.into());
-            }
+        } else if let Err(error) = key.delete_value("ScanPilot")
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
         }
         Ok(())
     }
@@ -335,16 +398,12 @@ pub fn register_notifications(exe: &Path) -> Result<()> {
     }
 }
 
-/// Genuine WinRT toast. Static PowerShell code reads data exclusively from environment
-/// variables and XML-escapes it. Spawned on a worker; never waits on the GUI thread.
-pub fn notify(_app_dir: &Path, document_id: &str, title: &str, body: &str) -> Result<()> {
-    if !document_id.is_empty() && !valid_id(document_id) {
-        bail!("Invalid document notification ID");
-    }
-    register_notifications(&std::env::current_exe()?)?;
-    const SCRIPT: &str = r#"
+const TOAST_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
+[Windows.UI.Notifications.ToastNotifier, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
+[Windows.UI.Notifications.ToastNotificationHistory, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null
 $title = [Security.SecurityElement]::Escape($env:SCANPILOT_TOAST_TITLE)
 $body = [Security.SecurityElement]::Escape($env:SCANPILOT_TOAST_BODY)
@@ -353,40 +412,107 @@ if ($env:SCANPILOT_TOAST_ID) { $uri = 'scanpilot://document/' + $env:SCANPILOT_T
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
 $xml.LoadXml('<toast activationType="protocol" launch="' + $uri + '"><visual><binding template="ToastGeneric"><text>' + $title + '</text><text>' + $body + '</text></binding></visual><actions><action content="Review" activationType="protocol" arguments="' + $uri + '"/></actions></toast>')
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('ScanPilot.Desktop').Show($toast)
+$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('ScanPilot.Desktop')
+if ($env:SCANPILOT_TOAST_TEST -eq '1') {
+    if ($null -ne $notifier.Setting -and $notifier.Setting.ToString() -ne 'Enabled') {
+        throw ('Windows notifications are not enabled for ScanPilot: ' + $notifier.Setting + '. Enable ScanPilot notifications in Windows Settings > System > Notifications.')
+    }
+    $toast.Tag = 'ScanPilotSelfTest'
+    $toast.Group = 'Diagnostics'
+}
+$notifier.Show($toast)
+if ($env:SCANPILOT_TOAST_TEST -eq '1') {
+    try {
+        $found = $false
+        for ($attempt = 0; $attempt -lt 20; $attempt++) {
+            $history = [Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory('ScanPilot.Desktop')
+            foreach ($item in $history) {
+                if ($item.Tag -eq 'ScanPilotSelfTest' -and $item.Group -eq 'Diagnostics' -and $item.Content.GetXml().Contains($env:SCANPILOT_TOAST_TITLE)) {
+                    $found = $true
+                    break
+                }
+            }
+            if ($found) { break }
+            Start-Sleep -Milliseconds 250
+        }
+        if (-not $found) {
+            throw 'Windows accepted the toast but did not retain it in Notification Center. Check notification policy, Do not disturb, and whether notifications are disabled for this app.'
+        }
+        Write-Output 'ScanPilot WinRT delivery and Notification Center history verified.'
+    } finally {
+        [Windows.UI.Notifications.ToastNotificationManager]::History.Remove('ScanPilotSelfTest', 'Diagnostics', 'ScanPilot.Desktop')
+    }
+}
 "#;
+
+fn toast_command(title: &str, body: &str, id: &str, test: bool) -> Command {
+    let mut command = Command::new(windows_program(
+        r"System32\WindowsPowerShell\v1.0\powershell.exe",
+    ));
+    command
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+        ])
+        .arg(powershell_encoded(TOAST_SCRIPT))
+        .env("SCANPILOT_TOAST_TITLE", title)
+        .env("SCANPILOT_TOAST_BODY", body)
+        .env("SCANPILOT_TOAST_ID", id)
+        .env("SCANPILOT_TOAST_TEST", if test { "1" } else { "0" });
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    command
+}
+
+/// Synchronous CLI diagnostic. Call from the real built ScanPilot executable,
+/// not a cargo-test executable, so registered protocol activation remains valid.
+/// Sends one synthetic toast, checks Notification Center history, and removes only
+/// the diagnostic tag/group. It never opens an inbox or changes any document.
+pub fn test_notification(_app_dir: &Path) -> Result<()> {
+    register_notifications(&std::env::current_exe()?)?;
+    let output = toast_command(
+        "ScanPilot notification self-test",
+        "Synthetic diagnostic only. No documents were processed.",
+        "",
+        true,
+    )
+    .output()
+    .context("Cannot start Windows PowerShell for the notification diagnostic")?;
+    if !output.status.success() {
+        bail!(
+            "Windows notification self-test failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    tracing::info!("{}", String::from_utf8_lossy(&output.stdout).trim());
+    Ok(())
+}
+
+/// Genuine WinRT toast. Static PowerShell code reads data exclusively from environment
+/// variables and XML-escapes it. Spawned on a worker; never waits on the GUI thread.
+pub fn notify(_app_dir: &Path, document_id: &str, title: &str, body: &str) -> Result<()> {
+    if !document_id.is_empty() && !valid_id(document_id) {
+        bail!("Invalid document notification ID");
+    }
+    register_notifications(&std::env::current_exe()?)?;
     let title: String = title.chars().take(256).collect();
     let body: String = body.chars().take(2048).collect();
     let id = document_id.to_owned();
-    thread::spawn(move || {
-        let mut command = Command::new(windows_program(
-            r"System32\WindowsPowerShell\v1.0\powershell.exe",
-        ));
-        command
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-EncodedCommand",
-            ])
-            .arg(powershell_encoded(SCRIPT))
-            .env("SCANPILOT_TOAST_TITLE", title)
-            .env("SCANPILOT_TOAST_BODY", body)
-            .env("SCANPILOT_TOAST_ID", id);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
-        }
-        match command.output() {
+    thread::spawn(
+        move || match toast_command(&title, &body, &id, false).output() {
             Ok(output) if output.status.success() => {}
             Ok(output) => tracing::warn!(
                 "Windows toast failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             ),
             Err(error) => tracing::warn!("Cannot launch Windows toast helper: {error}"),
-        }
-    });
+        },
+    );
     Ok(())
 }
 
@@ -407,5 +533,30 @@ mod tests {
         assert_eq!(powershell_encoded("A"), "QQA=");
         assert_eq!(powershell_encoded("AB"), "QQBCAA==");
         assert_eq!(powershell_encoded("ABC"), "QQBCAEMA");
+    }
+
+    #[test]
+    fn localhost_ipc_routes_initial_document_later_document_and_focus() {
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let instance = SingleInstance::acquire_at_address(Some("first-document".into()), address)
+            .unwrap()
+            .unwrap();
+        assert_eq!(take_activation().as_deref(), Some("first-document"));
+        assert!(
+            SingleInstance::acquire_at_address(Some("later-document".into()), address)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(take_activation().as_deref(), Some("later-document"));
+        assert!(
+            SingleInstance::acquire_at_address(None, address)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(take_activation().as_deref(), Some(""));
+        drop(instance);
     }
 }

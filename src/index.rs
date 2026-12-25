@@ -86,7 +86,7 @@ fn exclusion_path(path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn excluded(config: &Config, path: &Path, app_dir: Option<&Path>) -> bool {
+pub(crate) fn excluded(config: &Config, path: &Path, app_dir: Option<&Path>) -> bool {
     config
         .archive
         .excluded_paths
@@ -196,8 +196,69 @@ pub fn retrieve(dirs: &[Directory], metadata: &Metadata, limit: usize) -> Vec<Di
         .collect()
 }
 
+/// Retain specific model choices and an independently grounded sender hierarchy.
+/// Never invent a path or inspect archived filenames/content.
+pub fn refine_destinations(
+    directories: &[Directory],
+    metadata: &Metadata,
+    mut choices: Vec<crate::model::Destination>,
+) -> Vec<crate::model::Destination> {
+    let normalized = |text: &str| {
+        text.nfkc()
+            .flat_map(char::to_lowercase)
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    if let Some(sender) = metadata.sender.as_deref().filter(|s| !s.trim().is_empty()) {
+        let sender_key = normalized(sender);
+        for directory in directories {
+            let leaf = directory
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            if normalized(&leaf) == sender_key
+                && !choices
+                    .iter()
+                    .any(|c| c.directory_id == directory.id && c.new_components.is_empty())
+            {
+                let position = choices.len().min(1);
+                choices.insert(
+                    position,
+                    crate::model::Destination {
+                        directory_id: directory.id.clone(),
+                        path: directory.path.to_string_lossy().into(),
+                        reason: format!("Directory name matches the document sender: {sender}."),
+                        new_components: vec![],
+                    },
+                );
+            }
+        }
+    }
+    let effective = |choice: &crate::model::Destination| {
+        choice
+            .new_components
+            .iter()
+            .fold(PathBuf::from(&choice.path), |p, c| p.join(c))
+    };
+    let paths: Vec<_> = choices.iter().map(&effective).collect();
+    choices
+        .into_iter()
+        .enumerate()
+        .filter(|(index, choice)| {
+            !choice.new_components.is_empty()
+                || !paths.iter().enumerate().any(|(other, path)| {
+                    other != *index && path != &paths[*index] && path.starts_with(&paths[*index])
+                })
+        })
+        .map(|(_, choice)| choice)
+        .take(4)
+        .collect()
+}
+
 fn safe_component(value: &str) -> bool {
     if value.is_empty()
+        || value.encode_utf16().count() > 200
         || value == "."
         || value == ".."
         || value.ends_with(['.', ' '])
@@ -213,24 +274,21 @@ fn safe_component(value: &str) -> bool {
         .unwrap_or_default()
         .trim_end()
         .to_uppercase();
-    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$")
-        && !(["COM", "LPT"].iter().any(|prefix| {
-            stem.strip_prefix(prefix).is_some_and(|suffix| {
-                matches!(
-                    suffix,
-                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-                )
-            })
-        }))
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) && !(["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    }))
 }
 
-/// Validate existing destinations, or create safe proposed components only
-/// during an explicitly approved filing action. Model paths remain parent paths.
-pub fn validate_destination(
-    config: &Config,
-    destination: &Destination,
-    approve_new: bool,
-) -> Result<PathBuf> {
+/// Inspect suggestions without modifying the archive.
+pub fn preview_destination(config: &Config, destination: &Destination) -> Result<PathBuf> {
     let parent = canonical_directory(Path::new(&destination.path))?;
     if destination.directory_id != id(&parent) {
         bail!("Unknown or stale directory ID");
@@ -246,10 +304,8 @@ pub fn validate_destination(
     if !roots.iter().any(|root| parent.starts_with(root)) || excluded(config, &parent, app_dir) {
         bail!("Destination is outside the permitted archive");
     }
-    if !destination.new_components.is_empty()
-        && (!approve_new || !config.archive.allow_new_directory_suggestions)
-    {
-        bail!("New folders require explicit approval and enabled suggestions");
+    if !destination.new_components.is_empty() && !config.archive.allow_new_directory_suggestions {
+        bail!("New folder suggestions are disabled");
     }
     let mut result = parent.clone();
     for component in &destination.new_components {
@@ -264,26 +320,53 @@ pub fn validate_destination(
             bail!("Destination is excluded");
         }
     }
+    Ok(result)
+}
+
+/// Validate existing destinations, or create safe proposed components only
+/// during an explicitly approved filing action. Model paths remain parent paths.
+pub fn validate_destination(
+    config: &Config,
+    destination: &Destination,
+    approve_new: bool,
+) -> Result<PathBuf> {
+    Ok(validate_destination_with_created(config, destination, approve_new)?.0)
+}
+
+/// Return only directories successfully created by this invocation, never an
+/// already-existing directory (including one created concurrently).
+pub fn validate_destination_with_created(
+    config: &Config,
+    destination: &Destination,
+    approve_new: bool,
+) -> Result<(PathBuf, Vec<PathBuf>)> {
+    let result = preview_destination(config, destination)?;
+    let mut created = Vec::new();
     if !destination.new_components.is_empty() {
-        let mut current = parent;
+        if !approve_new {
+            bail!("New folders require explicit approval");
+        }
+        let mut current = canonical_directory(Path::new(&destination.path))?;
         for component in &destination.new_components {
             canonical_directory(&current)?;
             current.push(component);
-            match fs::create_dir(&current) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            let app_created = match fs::create_dir(&current) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
                 Err(error) => return Err(error).context("Create explicitly approved directory"),
-            }
+            };
             current = canonical_directory(&current)?;
-            if !roots.iter().any(|root| current.starts_with(root))
-                || excluded(config, &current, app_dir)
-            {
+            let executable = std::env::current_exe()?;
+            if excluded(config, &current, executable.parent()) {
                 bail!("New directory is outside the permitted archive");
             }
+            if app_created {
+                created.push(current.clone());
+            }
         }
-        result = current;
+        return Ok((current, created));
     }
-    Ok(result)
+    Ok((result, created))
 }
 
 #[cfg(test)]
@@ -407,6 +490,33 @@ mod tests {
         let mut config = Config::default();
         config.archive.roots = vec![root];
         assert_eq!(build(&config, &temporary.path().join("app"))?.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junction_is_neither_indexed_nor_accepted_as_destination() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().join("archive");
+        fs::create_dir(&root)?;
+        let junction = root.join("loop");
+        let status = std::process::Command::new(r"C:\Windows\System32\cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(temporary.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        anyhow::ensure!(
+            status.success(),
+            "Could not create isolated junction fixture"
+        );
+        let mut config = Config::default();
+        config.archive.roots = vec![root];
+        let directories = build(&config, &temporary.path().join("app"))?;
+        assert_eq!(directories.len(), 1);
+        assert!(canonical_directory(&junction).is_err());
+        fs::remove_dir(junction)?;
         Ok(())
     }
 }

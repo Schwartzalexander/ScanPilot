@@ -7,6 +7,7 @@ description = "Portable local-first PDF inbox assistant"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 eframe = { version = "0.33", features = ["persistence"] }
 egui_extras = { version = "0.33", features = ["image"] }
@@ -23,6 +24,7 @@ toml = "0.9"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+trash = "5"
 tray-icon = "0.21"
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }

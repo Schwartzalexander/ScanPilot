@@ -66,6 +66,7 @@ pub struct Ocr {
     pub dpi: u32,
     pub languages: Vec<String>,
     pub llm_correction: bool,
+    pub use_vision_when_available: bool,
     pub replace_pdf_text_layer: bool,
     pub max_pages: usize,
     pub max_pdf_mb: u64,
@@ -98,59 +99,120 @@ pub struct Advanced {
 }
 impl Default for General {
     fn default() -> Self {
-        Self { autostart: false, start_minimized: true, minimize_to_tray: true,
-            close_to_tray: true, theme: "system".into(), setup_complete: false }
+        Self {
+            autostart: false,
+            start_minimized: true,
+            minimize_to_tray: true,
+            close_to_tray: true,
+            theme: "system".into(),
+            setup_complete: false,
+        }
     }
 }
 impl Default for Inbox {
     fn default() -> Self {
         let default = PathBuf::from(r"D:\Cloud\OneDrive\ScanSnap");
-        Self { path: if default.exists() { default } else { PathBuf::new() },
-            process_existing: true, recursive: false, settle_seconds: 3 }
+        Self {
+            path: if default.exists() {
+                default
+            } else {
+                PathBuf::new()
+            },
+            process_existing: true,
+            recursive: false,
+            settle_seconds: 3,
+        }
     }
 }
 impl Default for Archive {
     fn default() -> Self {
-        Self { roots: vec![], excluded_paths: vec![], allow_new_directory_suggestions: true,
-            candidate_limit: 20, use_embeddings: false, refresh_seconds: 300, hash_scan_enabled: false }
+        Self {
+            roots: vec![],
+            excluded_paths: vec![],
+            allow_new_directory_suggestions: true,
+            candidate_limit: 20,
+            use_embeddings: false,
+            refresh_seconds: 300,
+            hash_scan_enabled: false,
+        }
     }
 }
 impl Default for OllamaConfig {
     fn default() -> Self {
-        Self { base_url: "http://localhost:11434".into(), analysis_model: String::new(),
-            correction_model: String::new(), embedding_model: String::new(), timeout_seconds: 180,
-            max_concurrent_requests: 1, context_tokens: 30000, temperature: 0.1, retries: 2,
-            executable: PathBuf::new(), model_directory: PathBuf::new() }
+        Self {
+            base_url: "http://localhost:11434".into(),
+            analysis_model: String::new(),
+            correction_model: String::new(),
+            embedding_model: String::new(),
+            timeout_seconds: 180,
+            max_concurrent_requests: 1,
+            context_tokens: 30000,
+            temperature: 0.1,
+            retries: 2,
+            executable: PathBuf::new(),
+            model_directory: PathBuf::new(),
+        }
     }
 }
 impl Default for Ocr {
     fn default() -> Self {
-        Self { mode: "always".into(), dpi: 300, languages: vec!["deu".into(), "eng".into()],
-            llm_correction: true, replace_pdf_text_layer: false, max_pages: 500,
-            max_pdf_mb: 250, process_timeout_seconds: 600, page_batch_size: 4 }
+        Self {
+            mode: "always".into(),
+            dpi: 300,
+            languages: vec!["deu".into(), "eng".into()],
+            llm_correction: true,
+            use_vision_when_available: true,
+            replace_pdf_text_layer: false,
+            max_pages: 500,
+            max_pdf_mb: 250,
+            process_timeout_seconds: 600,
+            page_batch_size: 4,
+        }
     }
 }
 impl Default for Naming {
     fn default() -> Self {
-        Self { template: "{date} {description}".into(), date_format: "yyyy-MM-dd".into(),
-            max_filename_chars: 79, alternative_count: 3 }
+        Self {
+            template: "{date} {description}".into(),
+            date_format: "yyyy-MM-dd".into(),
+            max_filename_chars: 79,
+            alternative_count: 3,
+        }
     }
 }
 impl Default for Notifications {
     fn default() -> Self {
-        Self { enabled: true, on_rename: true, on_error: true, on_duplicate: true }
+        Self {
+            enabled: true,
+            on_rename: true,
+            on_error: true,
+            on_duplicate: true,
+        }
     }
 }
 impl Default for Advanced {
     fn default() -> Self {
-        Self { reconcile_seconds: 30, max_retries: 5, log_level: "info".into(), log_retention_days: 14 }
+        Self {
+            reconcile_seconds: 30,
+            max_retries: 5,
+            log_level: "info".into(),
+            log_retention_days: 14,
+        }
     }
 }
 impl Default for Config {
     fn default() -> Self {
-        Self { schema_version: 1, general: General::default(), inbox: Inbox::default(),
-            archive: Archive::default(), ollama: OllamaConfig::default(), ocr: Ocr::default(),
-            naming: Naming::default(), notifications: Notifications::default(), advanced: Advanced::default() }
+        Self {
+            schema_version: 1,
+            general: General::default(),
+            inbox: Inbox::default(),
+            archive: Archive::default(),
+            ollama: OllamaConfig::default(),
+            ocr: Ocr::default(),
+            naming: Naming::default(),
+            notifications: Notifications::default(),
+            advanced: Advanced::default(),
+        }
     }
 }
 impl Config {
@@ -161,43 +223,101 @@ impl Config {
             config.save(app_dir)?;
             return Ok(config);
         }
-        let config: Self = toml::from_str(&std::fs::read_to_string(&path)?)
+        let mut config: Self = toml::from_str(&std::fs::read_to_string(&path)?)
             .context("Invalid config.toml. Original file was left unchanged")?;
         config.validate()?;
+        if !config.general.setup_complete && config.inbox.path.as_os_str().is_empty() {
+            // A shipped generic template can still offer the real first-run
+            // default. Nothing is monitored until the user completes setup.
+            config.inbox.path = Inbox::default().path;
+        }
         Ok(config)
     }
     pub fn validate(&self) -> Result<()> {
-        if self.schema_version != 1 { bail!("Unsupported config schema version"); }
+        if self.schema_version != 1 {
+            bail!("Unsupported config schema version");
+        }
         let url = reqwest::Url::parse(&self.ollama.base_url).context("Invalid Ollama URL")?;
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
             bail!("Ollama URL must use HTTP or HTTPS");
         }
-        if !(72..=600).contains(&self.ocr.dpi) { bail!("OCR DPI must be between 72 and 600"); }
-        if self.ocr.languages.is_empty() || self.ocr.languages.iter().any(|l| !l.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            bail!("Ollama URL must not contain credentials, query parameters or fragments");
+        }
+        if !["system", "light", "dark"].contains(&self.general.theme.as_str()) {
+            bail!("Theme must be system, light or dark");
+        }
+        if !self.ollama.temperature.is_finite()
+            || !(0.0..=2.0).contains(&self.ollama.temperature)
+            || self.ollama.retries > 8
+            || self.ollama.context_tokens > 1_048_576
+            || self.ollama.timeout_seconds > 86400
+            || self.ocr.process_timeout_seconds > 86400
+            || self.ocr.max_pages > 10000
+            || self.ocr.max_pdf_mb > 16384
+        {
+            bail!("Resource limits exceed supported bounds; check Ollama and OCR settings");
+        }
+        if !(72..=600).contains(&self.ocr.dpi) {
+            bail!("OCR DPI must be between 72 and 600");
+        }
+        if self.ocr.languages.is_empty()
+            || self
+                .ocr
+                .languages
+                .iter()
+                .any(|l| !l.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        {
             bail!("Select valid installed OCR language codes");
         }
-        if self.ocr.mode != "always" { bail!("Only fresh OCR mode 'always' is supported"); }
-        if self.ocr.max_pages == 0 || self.ocr.max_pdf_mb == 0 || self.ocr.page_batch_size == 0
-            || self.ocr.process_timeout_seconds == 0 || self.ollama.timeout_seconds == 0
-            || self.ollama.context_tokens < 2048 || self.archive.candidate_limit == 0
-            || self.advanced.reconcile_seconds < 3 || self.inbox.settle_seconds == 0 {
+        if self.ocr.mode != "always" {
+            bail!("Only fresh OCR mode 'always' is supported");
+        }
+        if self.ocr.max_pages == 0
+            || self.ocr.max_pdf_mb == 0
+            || self.ocr.page_batch_size == 0
+            || self.ocr.process_timeout_seconds == 0
+            || self.ollama.timeout_seconds == 0
+            || self.ollama.context_tokens < 2048
+            || self.archive.candidate_limit == 0
+            || self.advanced.reconcile_seconds < 3
+            || self.inbox.settle_seconds == 0
+        {
             bail!("Resource limits must be positive; reconciliation >= 3 seconds, context >= 2048");
         }
-        if self.ollama.max_concurrent_requests != 1 { bail!("This release processes one Ollama request at a time"); }
+        if self.ollama.max_concurrent_requests != 1 {
+            bail!("This release processes one Ollama request at a time");
+        }
         if !self.inbox.path.as_os_str().is_empty() && !self.inbox.path.is_absolute() {
             bail!("Inbox must be an absolute path");
         }
         if self.archive.excluded_paths.iter().any(|p| !p.is_absolute()) {
             bail!("Archive exclusions must be absolute paths");
         }
-        if self.archive.use_embeddings { bail!("Embedding retrieval is not enabled in this build; use lexical retrieval"); }
-        if !(24..=240).contains(&self.naming.max_filename_chars) { bail!("Filename limit must be 24–240 characters"); }
-        if self.naming.alternative_count > 3 { bail!("At most three alternative names are supported"); }
+        if self.archive.candidate_limit > 256 {
+            bail!("Directory candidate limit must be at most 256");
+        }
+        if self.archive.use_embeddings && self.ollama.embedding_model.trim().is_empty() {
+            bail!("Select an installed embedding model before enabling embeddings");
+        }
+        if !(24..=240).contains(&self.naming.max_filename_chars) {
+            bail!("Filename limit must be 24–240 characters");
+        }
+        if self.naming.alternative_count > 3 {
+            bail!("At most three alternative names are supported");
+        }
         crate::naming::validate_template(&self.naming)?;
         for root in &self.archive.roots {
-            if !root.is_absolute() { bail!("Archive roots must be absolute paths"); }
-            if !self.inbox.path.as_os_str().is_empty() &&
-                (root.starts_with(&self.inbox.path) || self.inbox.path.starts_with(root)) {
+            if !root.is_absolute() {
+                bail!("Archive roots must be absolute paths");
+            }
+            if !self.inbox.path.as_os_str().is_empty()
+                && (root.starts_with(&self.inbox.path) || self.inbox.path.starts_with(root))
+            {
                 bail!("Inbox and archive roots must not overlap");
             }
         }
@@ -208,7 +328,10 @@ impl Config {
         std::fs::create_dir_all(app_dir)?;
         let target = app_dir.join("config.toml");
         let temp = app_dir.join(format!("config.{}.tmp", uuid::Uuid::new_v4()));
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
         use std::io::Write;
         file.write_all(toml::to_string_pretty(self)?.as_bytes())?;
         file.sync_all()?;
@@ -233,6 +356,9 @@ mod tests {
         assert_eq!(Config::load(dir.path()).unwrap().ocr.dpi, 300);
         std::fs::write(dir.path().join("config.toml"), "bad = [").unwrap();
         assert!(Config::load(dir.path()).is_err());
-        assert_eq!(std::fs::read_to_string(dir.path().join("config.toml")).unwrap(), "bad = [");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+            "bad = ["
+        );
     }
 }

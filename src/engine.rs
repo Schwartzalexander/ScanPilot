@@ -1,30 +1,91 @@
 use crate::{
-    config::Config, filing, index, llm::Ollama, model::{Destination, Document, Operation},
-    naming, pdf::{PdfBackend, PortablePdf}, store::Store,
+    config::Config,
+    filing, index,
+    llm::{LlmBackend, Ollama},
+    model::{Destination, Document, Operation},
+    naming,
+    pdf::{PdfBackend, PortablePdf},
+    store::Store,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use notify::Watcher;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, Sender}},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
 #[derive(Debug)]
+// Keep the typed GUI API stable: these low-frequency user requests are passed
+// directly rather than forcing allocations and Box handling into every caller.
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
-    Configure(Config), Pause(bool), Refresh, Retry(String), Reanalyze(String),
-    Rename { id: String, name: String },
-    File { id: String, destination: Destination, approve_new: bool },
-    Undo(String), Test(PathBuf), DiscoverModels, HashScan,
-    Import { paths: Vec<PathBuf>, copy: bool },
-    Preview { path: PathBuf, page: usize, zoom: f32 }, Exit,
+    Configure(Config),
+    Pause(bool),
+    Refresh,
+    Retry(String),
+    Reanalyze(String),
+    Rename {
+        id: String,
+        name: String,
+    },
+    File {
+        id: String,
+        destination: Destination,
+        approve_new: bool,
+    },
+    Undo(String),
+    UndoTo {
+        operation_id: String,
+        path: PathBuf,
+    },
+    Recycle {
+        id: String,
+    },
+    Test(PathBuf),
+    TestWithConfig {
+        path: PathBuf,
+        config: Config,
+    },
+    DiscoverModels,
+    HashScan,
+    Import {
+        paths: Vec<PathBuf>,
+        copy: bool,
+    },
+    Preview {
+        path: PathBuf,
+        page: usize,
+        zoom: f32,
+    },
+    Exit,
 }
 #[derive(Debug)]
+// Completed test results own their structured document; avoid changing the
+// existing GUI/event interface solely to shrink this low-frequency enum.
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
-    Snapshot { documents: Vec<Document>, operations: Vec<Operation>, directories: usize, paused: bool },
-    Status(String), Error(String), Models(Vec<String>), TestResult(Document),
-    PreviewReady { path: PathBuf, page: usize, image: PathBuf }, Finished,
+    Snapshot {
+        documents: Vec<Document>,
+        operations: Vec<Operation>,
+        directories: usize,
+        paused: bool,
+    },
+    Status(String),
+    Error(String),
+    Models(Vec<String>),
+    TestResult(Document),
+    PreviewReady {
+        path: PathBuf,
+        page: usize,
+        image: PathBuf,
+    },
+    Finished,
 }
 pub struct EngineHandle {
     pub sender: Sender<Command>,
@@ -41,66 +102,160 @@ pub fn spawn(app_dir: PathBuf, config: Config) -> Result<EngineHandle> {
     let preview_dir = app_dir.clone();
     let preview_events = events.clone();
     let (previews, preview_rx) = mpsc::channel::<(PathBuf, usize, f32)>();
-    std::thread::Builder::new().name("scanpilot-preview".into()).spawn(move || {
-        let pdf = PortablePdf::new(&preview_dir);
-        for (path, page, zoom) in preview_rx {
-            if stop_router.load(Ordering::Relaxed) { break; }
-            let result = (|| -> Result<PathBuf> {
-                let dir = preview_dir.join("work").join("preview");
-                std::fs::create_dir_all(&dir)?;
-                let output = dir.join(format!("{}.png", uuid::Uuid::new_v4()));
-                pdf.preview(&path, page, zoom, &output)?;
-                let mut old: Vec<_> = std::fs::read_dir(&dir)?.filter_map(Result::ok)
-                    .filter(|e| e.path().extension().is_some_and(|x| x == "png"))
-                    .collect();
-                old.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
-                let remove = old.len().saturating_sub(8);
-                for entry in old.into_iter().take(remove) {
-                    if entry.path() != output { let _ = std::fs::remove_file(entry.path()); }
-                }
-                Ok(output)
-            })();
-            match result {
-                Ok(image) => { let _ = preview_events.send(Event::PreviewReady { path, page, image }); }
-                Err(e) => { let _ = preview_events.send(Event::Error(format!("Preview: {e:#}"))); }
-            }
-        }
-    })?;
-    let exit_flag = stopped.clone();
-    std::thread::Builder::new().name("scanpilot-router".into()).spawn(move || {
-        for command in commands {
-            match command {
-                Command::Preview { path, page, zoom } => { let _ = previews.send((path, page, zoom)); }
-                Command::Exit => {
-                    exit_flag.store(true, Ordering::Relaxed);
-                    let _ = jobs.send(Command::Exit);
+    std::thread::Builder::new()
+        .name("scanpilot-preview".into())
+        .spawn(move || {
+            let pdf = PortablePdf::new(&preview_dir);
+            let _cancellation =
+                CancellationBridge::new(stop_router.clone(), vec![pdf.cancellation_handle()]);
+            for (path, page, zoom) in preview_rx {
+                if stop_router.load(Ordering::Relaxed) {
                     break;
                 }
-                other => { if jobs.send(other).is_err() { break; } }
+                let result = (|| -> Result<PathBuf> {
+                    let dir = preview_dir.join("work").join("preview");
+                    std::fs::create_dir_all(&dir)?;
+                    let output = dir.join(format!("{}.png", uuid::Uuid::new_v4()));
+                    pdf.preview(&path, page, zoom, &output)?;
+                    let mut old: Vec<_> = std::fs::read_dir(&dir)?
+                        .filter_map(Result::ok)
+                        .filter(|e| e.path().extension().is_some_and(|x| x == "png"))
+                        .collect();
+                    old.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+                    let remove = old.len().saturating_sub(8);
+                    for entry in old.into_iter().take(remove) {
+                        if entry.path() != output {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                    Ok(output)
+                })();
+                match result {
+                    Ok(image) => {
+                        let _ = preview_events.send(Event::PreviewReady { path, page, image });
+                    }
+                    Err(e) => {
+                        let _ = preview_events.send(Event::Error(format!("Preview: {e:#}")));
+                    }
+                }
             }
-        }
-    })?;
-    std::thread::Builder::new().name("scanpilot-worker".into()).spawn(move || {
-        let mut worker = Worker {
-            app_dir, config, store, events, stopped,
-            paused: false, directories: vec![], stable: HashMap::new(), skipped: HashSet::new(),
-            last_scan: Instant::now() - Duration::from_secs(3600),
-            last_index: Instant::now() - Duration::from_secs(3600),
-        };
-        if let Err(e) = worker.run(job_rx) { worker.error(format!("Worker stopped: {e:#}")); }
-        let _ = worker.events.send(Event::Finished);
-    })?;
+        })?;
+    let exit_flag = stopped.clone();
+    std::thread::Builder::new()
+        .name("scanpilot-router".into())
+        .spawn(move || {
+            for command in commands {
+                match command {
+                    Command::Preview { path, page, zoom } => {
+                        let _ = previews.send((path, page, zoom));
+                    }
+                    Command::Exit => {
+                        exit_flag.store(true, Ordering::Relaxed);
+                        let _ = jobs.send(Command::Exit);
+                        break;
+                    }
+                    other => {
+                        if jobs.send(other).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            exit_flag.store(true, Ordering::Release);
+        })?;
+    std::thread::Builder::new()
+        .name("scanpilot-worker".into())
+        .spawn(move || {
+            let mut worker = Worker {
+                app_dir,
+                config,
+                store,
+                events,
+                stopped,
+                paused: false,
+                directories: vec![],
+                stable: HashMap::new(),
+                observed: HashMap::new(),
+                skipped: HashSet::new(),
+                last_scan: Instant::now() - Duration::from_secs(3600),
+                last_index: Instant::now() - Duration::from_secs(3600),
+            };
+            if let Err(e) = worker.run(job_rx) {
+                worker.error(format!("Worker stopped: {e:#}"));
+            }
+            worker.stopped.store(true, Ordering::Release);
+            let _ = worker.events.send(Event::Finished);
+        })?;
     Ok(EngineHandle { sender, receiver })
 }
 
 struct Worker {
-    app_dir: PathBuf, config: Config, store: Store, events: Sender<Event>,
-    stopped: Arc<AtomicBool>, paused: bool, directories: Vec<index::Directory>,
-    stable: HashMap<PathBuf, (u64, SystemTime, Instant)>, skipped: HashSet<PathBuf>,
-    last_scan: Instant, last_index: Instant,
+    app_dir: PathBuf,
+    config: Config,
+    store: Store,
+    events: Sender<Event>,
+    stopped: Arc<AtomicBool>,
+    paused: bool,
+    directories: Vec<index::Directory>,
+    stable: HashMap<PathBuf, (u64, SystemTime, Instant)>,
+    skipped: HashSet<PathBuf>,
+    observed: HashMap<PathBuf, (u64, SystemTime)>,
+    last_scan: Instant,
+    last_index: Instant,
 }
+
+/// Bridge the router's stop flag to cancellable native/PDF and HTTP backends.
+/// Dropping the guard promptly stops its monitor after the job finishes.
+struct CancellationBridge {
+    done: Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct TemporaryPreview(PathBuf);
+
+impl Drop for TemporaryPreview {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl CancellationBridge {
+    fn new(stopped: Arc<AtomicBool>, handles: Vec<Arc<AtomicBool>>) -> Self {
+        let (done, receiver) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            loop {
+                if stopped.load(Ordering::Acquire) {
+                    for handle in handles {
+                        handle.store(true, Ordering::Release);
+                    }
+                    return;
+                }
+                match receiver.recv_timeout(Duration::from_millis(40)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        });
+        Self {
+            done,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for CancellationBridge {
+    fn drop(&mut self) {
+        let _ = self.done.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 impl Worker {
-    fn status(&self, message: impl Into<String>) { let _ = self.events.send(Event::Status(message.into())); }
+    fn status(&self, message: impl Into<String>) {
+        let _ = self.events.send(Event::Status(message.into()));
+    }
     fn error(&self, message: impl Into<String>) {
         let message = message.into();
         tracing::warn!("{message}");
@@ -108,16 +263,44 @@ impl Worker {
     }
     fn snapshot(&self) -> Result<()> {
         let _ = self.events.send(Event::Snapshot {
-            documents: self.store.documents()?, operations: self.store.operations()?,
-            directories: self.directories.len(), paused: self.paused,
+            documents: self.store.documents()?,
+            operations: self.store.operations()?,
+            directories: self.directories.len(),
+            paused: self.paused,
         });
         Ok(())
     }
     fn run(&mut self, commands: Receiver<Command>) -> Result<()> {
         // Recover using the journal, never infer success from a missing source alone.
-        filing::recover(&self.store)?;
+        for warning in filing::recover_with_warnings(&self.store)? {
+            self.error(format!("Filesystem recovery requires review: {warning}"));
+        }
+        let unfinished: HashSet<_> = self
+            .store
+            .operations()?
+            .into_iter()
+            .filter(|operation| {
+                !["completed", "undone", "aborted"].contains(&operation.status.as_str())
+            })
+            .map(|operation| operation.document_id)
+            .collect();
         for mut doc in self.store.documents()? {
-            if !["ready_to_file", "filed", "duplicate", "failed", "missing", "queued", "retry_pending"].contains(&doc.status.as_str()) {
+            if unfinished.contains(&doc.id) {
+                doc.status = "failed".into();
+                doc.error = Some("An interrupted filesystem operation requires manual recovery. Source files have been retained where possible.".into());
+                self.store.save(&doc)?;
+            } else if ![
+                "ready_to_file",
+                "filed",
+                "duplicate",
+                "failed",
+                "missing",
+                "deleted",
+                "queued",
+                "retry_pending",
+            ]
+            .contains(&doc.status.as_str())
+            {
                 doc.status = "queued".into();
                 self.store.save(&doc)?;
             }
@@ -126,59 +309,113 @@ impl Worker {
         if !self.config.inbox.process_existing {
             self.skipped.extend(self.inbox_files());
         }
-        let (watch_tx, watch_rx) = mpsc::channel();
-        let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if let Ok(event) = event {
-                // Access events generated by reading OCR inputs must not cause hot loops.
-                if !matches!(event.kind, notify::EventKind::Access(_)) {
-                    let _ = watch_tx.send(());
+        let (watch_tx, watch_rx) = mpsc::sync_channel(1);
+        let mut watcher = match notify::recommended_watcher(
+            move |event: notify::Result<notify::Event>| {
+                if let Ok(event) = event {
+                    // Access events generated by reading OCR inputs must not cause hot loops.
+                    if !matches!(event.kind, notify::EventKind::Access(_)) {
+                        let _ = watch_tx.try_send(());
+                    }
                 }
+            },
+        ) {
+            Ok(watcher) => Some(watcher),
+            Err(error) => {
+                self.error(format!("Filesystem watcher unavailable; periodic reconciliation remains active: {error}"));
+                None
             }
-        })?;
+        };
         let mut watched = PathBuf::new();
         self.snapshot()?;
         loop {
-            if self.stopped.load(Ordering::Relaxed) { break; }
+            if self.stopped.load(Ordering::Relaxed) {
+                break;
+            }
             match commands.recv_timeout(Duration::from_millis(500)) {
                 Ok(Command::Exit) => break,
                 Ok(command) => {
-                    if let Err(e) = self.command(command) { self.error(format!("{e:#}")); }
+                    if let Err(e) = self.command(command) {
+                        self.error(format!("{e:#}"));
+                    }
                     self.snapshot()?;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            if self.config.inbox.path != watched && self.config.inbox.path.is_dir() {
-                if !watched.as_os_str().is_empty() { let _ = watcher.unwatch(&watched); }
-                watcher.watch(&self.config.inbox.path, if self.config.inbox.recursive {
-                    notify::RecursiveMode::Recursive
-                } else { notify::RecursiveMode::NonRecursive })?;
-                watched = self.config.inbox.path.clone();
+            if !watched.as_os_str().is_empty()
+                && (!watched.is_dir() || self.config.inbox.path != watched)
+            {
+                if let Some(watcher) = watcher.as_mut() {
+                    let _ = watcher.unwatch(&watched);
+                }
+                watched.clear();
+            }
+            if self.config.inbox.path != watched
+                && self.config.inbox.path.is_dir()
+                && let Some(watcher) = watcher.as_mut()
+            {
+                match watcher.watch(
+                    &self.config.inbox.path,
+                    if self.config.inbox.recursive {
+                        notify::RecursiveMode::Recursive
+                    } else {
+                        notify::RecursiveMode::NonRecursive
+                    },
+                ) {
+                    Ok(()) => watched = self.config.inbox.path.clone(),
+                    Err(error) => self.error(format!(
+                        "Cannot watch inbox; periodic reconciliation remains active: {error}"
+                    )),
+                }
             }
             let changed = watch_rx.try_iter().count() > 0;
             if self.config.general.setup_complete && !self.paused {
-                if changed || self.last_scan.elapsed().as_secs() >= self.config.advanced.reconcile_seconds
-                    || !self.stable.is_empty() {
-                    self.reconcile()?;
+                if changed
+                    || self.last_scan.elapsed().as_secs() >= self.config.advanced.reconcile_seconds
+                    || !self.stable.is_empty()
+                {
+                    if let Err(error) = self.reconcile() {
+                        self.error(format!("Inbox reconciliation: {error:#}"));
+                    }
                     self.last_scan = Instant::now();
                 }
-                if self.last_index.elapsed().as_secs() >= self.config.archive.refresh_seconds.max(10) {
+                if self.last_index.elapsed().as_secs()
+                    >= self.config.archive.refresh_seconds.max(10)
+                {
                     self.refresh_index();
                 }
-                if let Some(mut doc) = self.store.documents()?.into_iter().find(|d|
-                    (d.status == "queued" || d.status == "retry_pending") &&
-                    d.retry_after <= chrono::Utc::now().timestamp()) {
+                if let Some(mut doc) = self.store.documents()?.into_iter().find(|d| {
+                    (d.status == "queued" || d.status == "retry_pending")
+                        && d.retry_after <= chrono::Utc::now().timestamp()
+                }) {
                     if let Err(e) = self.process(&mut doc, false) {
+                        if self.stopped.load(Ordering::Acquire) {
+                            doc.status = "queued".into();
+                            doc.error =
+                                Some("Processing stopped; completed stages are retained.".into());
+                            self.store.save(&doc)?;
+                            break;
+                        }
                         doc.attempts += 1;
                         let transient = doc.attempts <= self.config.advanced.max_retries;
                         doc.status = if transient { "retry_pending" } else { "failed" }.into();
-                        doc.retry_after = chrono::Utc::now().timestamp() +
-                            (10_i64 * 2_i64.pow(doc.attempts.min(8))) + i64::from(rand::random::<u8>() % 7);
+                        doc.retry_after = chrono::Utc::now().timestamp()
+                            + (10_i64 * 2_i64.pow(doc.attempts.min(8)))
+                            + i64::from(rand::random::<u8>() % 7);
                         doc.error = Some(format!("{e:#}"));
                         self.store.save(&doc)?;
                         self.error(format!("{}: {e:#}", doc.original_name));
-                        if !transient && self.config.notifications.enabled && self.config.notifications.on_error {
-                            let _ = crate::platform::notify(&self.app_dir, &doc.id, "ScanPilot: review needed", &format!("{}: {e}", doc.original_name));
+                        if !transient
+                            && self.config.notifications.enabled
+                            && self.config.notifications.on_error
+                        {
+                            let _ = crate::platform::notify(
+                                &self.app_dir,
+                                &doc.id,
+                                "ScanPilot: review needed",
+                                &format!("{}: {e}", doc.original_name),
+                            );
                         }
                     }
                     self.snapshot()?;
@@ -186,58 +423,157 @@ impl Worker {
             }
         }
         self.status("Stopped safely. Completed stages are saved.");
+        self.stopped.store(true, Ordering::Release);
         Ok(())
     }
     fn inbox_files(&self) -> Vec<PathBuf> {
-        if !self.config.inbox.path.is_dir() { return vec![]; }
-        walkdir::WalkDir::new(&self.config.inbox.path).follow_links(false)
-            .max_depth(if self.config.inbox.recursive { usize::MAX } else { 1 })
-            .into_iter().filter_map(Result::ok)
-            .filter(|e| e.file_type().is_file() && e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf")))
-            .map(|e| e.into_path()).collect()
+        if !self.config.inbox.path.is_dir() {
+            return vec![];
+        }
+        let app_dir = self.app_dir.canonicalize().ok();
+        walkdir::WalkDir::new(&self.config.inbox.path)
+            .follow_links(false)
+            .max_depth(if self.config.inbox.recursive {
+                usize::MAX
+            } else {
+                1
+            })
+            .into_iter()
+            .filter_entry(|entry| {
+                !index::is_reparse(entry.path())
+                    && !app_dir.as_ref().is_some_and(|app| {
+                        entry
+                            .path()
+                            .canonicalize()
+                            .is_ok_and(|path| path.starts_with(app))
+                    })
+            })
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_type().is_file()
+                    && e.path()
+                        .extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("pdf"))
+            })
+            .filter(|e| {
+                !e.file_name()
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .starts_with(".scanpilot-")
+            })
+            .filter_map(|e| e.path().canonicalize().ok())
+            .collect()
     }
     fn reconcile(&mut self) -> Result<()> {
         let mut docs = self.store.documents()?;
         let files = self.inbox_files();
-        self.stable.retain(|p,_| files.contains(p));
+        self.stable.retain(|p, _| files.contains(p));
+        self.observed.retain(|p, _| files.contains(p));
+        self.skipped.retain(|p| files.contains(p));
         for path in files {
-            if self.skipped.contains(&path) { continue; }
-            let metadata = match path.metadata() { Ok(m) => m, Err(_) => continue };
+            if self.skipped.contains(&path) {
+                continue;
+            }
+            let metadata = match path.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
             let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             let signature = (metadata.len(), modified);
-            let known = docs.iter().position(|d| Path::new(&d.path) == path);
+            let known = docs.iter().position(|d| {
+                Path::new(&d.path) == path
+                    || Path::new(&d.path)
+                        .canonicalize()
+                        .is_ok_and(|known| known == path)
+            });
             if let Some(i) = known {
-                let d = &docs[i];
-                // Size/mtime alone is not authoritative, but avoid rehashing idle files continuously.
-                if d.modified_at == modified.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() as i64 {
+                if docs[i].status == "deleted" {
+                    continue;
+                }
+                // Preserve subsecond precision and size; persisted second-resolution
+                // timestamps are not a safe change detector. Rehash on every restart.
+                if docs[i].status != "missing" && self.observed.get(&path) == Some(&signature) {
                     continue;
                 }
             }
-            let entry = self.stable.entry(path.clone()).or_insert((signature.0, signature.1, Instant::now()));
-            if (entry.0,entry.1) != signature { *entry = (signature.0,signature.1,Instant::now()); continue; }
-            if entry.2.elapsed().as_secs() < self.config.inbox.settle_seconds { continue; }
-            if std::fs::File::open(&path).is_err() { continue; }
-            if let Err(e) = filing::validate_pdf(&path) {
-                self.status(format!("Waiting for a complete readable PDF: {} ({e})", path.display()));
+            let entry = self.stable.entry(path.clone()).or_insert((
+                signature.0,
+                signature.1,
+                Instant::now(),
+            ));
+            if (entry.0, entry.1) != signature {
+                *entry = (signature.0, signature.1, Instant::now());
                 continue;
             }
-            let hash = filing::hash_file(&path)?;
+            if entry.2.elapsed().as_secs() < self.config.inbox.settle_seconds {
+                continue;
+            }
+            if std::fs::File::open(&path).is_err() {
+                continue;
+            }
+            if let Err(e) = filing::validate_pdf(&path) {
+                self.status(format!(
+                    "Waiting for a complete readable PDF: {} ({e})",
+                    path.display()
+                ));
+                continue;
+            }
+            let hash = match filing::hash_file(&path) {
+                Ok(hash) => hash,
+                Err(error) => {
+                    self.status(format!(
+                        "Waiting for readable PDF: {} ({error})",
+                        path.display()
+                    ));
+                    continue;
+                }
+            };
             if let Some(i) = known {
                 if docs[i].current_hash == hash {
-                    docs[i].modified_at = modified.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+                    if docs[i].status == "missing" {
+                        docs[i].status = if docs[i].metadata.is_some() && !docs[i].names.is_empty()
+                        {
+                            "ready_to_file"
+                        } else {
+                            "queued"
+                        }
+                        .into();
+                        docs[i].error = None;
+                    }
+                    docs[i].modified_at = modified
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
                     self.store.save(&docs[i])?;
                 } else {
                     let mut doc = Document::new(&path, hash);
                     doc.id = docs[i].id.clone();
                     doc.original_name = docs[i].original_name.clone();
+                    doc.original_hash = docs[i].original_hash.clone();
+                    doc.fallback_date = docs[i].fallback_date.clone();
+                    doc.modified_at = modified
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
                     self.store.save(&doc)?;
                     docs[i] = doc;
                 }
             } else {
                 // A user moved/renamed an existing tracked document: retain stable identity.
-                if let Some(old) = docs.iter_mut().find(|d| d.current_hash == hash && !Path::new(&d.path).exists()) {
+                if let Some(old) = docs
+                    .iter_mut()
+                    .find(|d| d.current_hash == hash && !Path::new(&d.path).exists())
+                {
                     old.path = path.to_string_lossy().into();
-                    if old.status == "missing" { old.status = "ready_to_file".into(); }
+                    if old.status == "missing" {
+                        old.status = if old.metadata.is_some() && !old.names.is_empty() {
+                            "ready_to_file"
+                        } else {
+                            "queued"
+                        }
+                        .into();
+                        old.error = None;
+                    }
                     self.store.save(old)?;
                 } else {
                     let doc = Document::new(&path, hash);
@@ -245,10 +581,13 @@ impl Worker {
                     docs.push(doc);
                 }
             }
+            self.observed.insert(path.clone(), signature);
             self.stable.remove(&path);
         }
         for mut doc in self.store.documents()? {
-            if !Path::new(&doc.path).exists() && doc.status != "missing" {
+            if !Path::new(&doc.path).exists()
+                && !["missing", "deleted"].contains(&doc.status.as_str())
+            {
                 doc.status = "missing".into();
                 doc.error = Some("File was externally moved or deleted. Reconciliation will recover a matching inbox file.".into());
                 self.store.save(&doc)?;
@@ -259,7 +598,10 @@ impl Worker {
     fn refresh_index(&mut self) {
         match index::build(&self.config, &self.app_dir) {
             Ok(dirs) => {
-                self.status(format!("Indexed {} archive directories (directory names only)", dirs.len()));
+                self.status(format!(
+                    "Indexed {} archive directories (directory names only)",
+                    dirs.len()
+                ));
                 self.directories = dirs;
             }
             Err(e) => self.error(format!("Directory index: {e:#}")),
@@ -269,44 +611,185 @@ impl Worker {
     fn transition(&self, doc: &mut Document, status: &str, test: bool) -> Result<()> {
         doc.status = status.into();
         self.status(format!("{status}: {}", doc.original_name));
-        if !test { self.store.save(doc)?; self.snapshot()?; }
+        if !test {
+            self.store.save(doc)?;
+            self.snapshot()?;
+        }
         Ok(())
     }
     fn check_cancel(&self) -> Result<()> {
-        if self.stopped.load(Ordering::Relaxed) { bail!("Processing cancelled; stage retained"); }
+        if self.stopped.load(Ordering::Relaxed) {
+            bail!("Processing cancelled; stage retained");
+        }
         Ok(())
     }
     fn process(&mut self, doc: &mut Document, test: bool) -> Result<()> {
-        let path = PathBuf::from(&doc.path);
-        filing::validate_pdf(&path)?;
-        if filing::hash_file(&path)? != doc.current_hash { bail!("Source changed; reconcile before retry"); }
         let pdf = PortablePdf::new(&self.app_dir);
         let llm = Ollama::new(&self.config, &self.app_dir)?;
+        let _cancellation = CancellationBridge::new(
+            self.stopped.clone(),
+            vec![pdf.cancellation_handle(), llm.cancellation_handle()],
+        );
+        self.process_with_backends(doc, test, &pdf, &llm)
+    }
+
+    fn check_source(&self, doc: &Document) -> Result<()> {
+        ensure!(
+            filing::hash_file(Path::new(&doc.path))? == doc.current_hash,
+            "Source changed; reconcile before retry"
+        );
+        Ok(())
+    }
+
+    fn ensure_no_pending_operations(&self, id: &str) -> Result<()> {
+        ensure!(
+            !self
+                .store
+                .operations()?
+                .iter()
+                .any(|operation| operation.document_id == id
+                    && !["completed", "undone", "aborted"].contains(&operation.status.as_str())),
+            "An interrupted filesystem operation requires manual recovery before this document can be modified"
+        );
+        Ok(())
+    }
+
+    fn ensure_inbox_document(&self, document: &Document) -> Result<()> {
+        ensure!(
+            !["filed", "deleted"].contains(&document.status.as_str()),
+            "Filed or deleted documents cannot be automatically reprocessed or recycled"
+        );
+        let path = Path::new(&document.path);
+        ensure!(!index::is_reparse(path), "Document is a reparse point");
+        index::canonical_directory(
+            path.parent()
+                .context("Document requires a parent directory")?,
+        )?;
+        let inbox = index::canonical_directory(&self.config.inbox.path)?;
+        ensure!(
+            path.canonicalize()?.starts_with(inbox),
+            "This action is restricted to the configured inbox"
+        );
+        Ok(())
+    }
+
+    fn process_with_backends(
+        &mut self,
+        doc: &mut Document,
+        test: bool,
+        pdf: &dyn PdfBackend,
+        llm: &dyn LlmBackend,
+    ) -> Result<()> {
+        let path = PathBuf::from(&doc.path);
+        filing::validate_pdf(&path)?;
+        ensure!(
+            std::fs::metadata(&path)?.len()
+                <= self.config.ocr.max_pdf_mb.saturating_mul(1024 * 1024),
+            "PDF exceeds the configured file-size limit"
+        );
+        self.check_source(doc)?;
+        if !test {
+            self.ensure_no_pending_operations(&doc.id)?;
+            self.ensure_inbox_document(doc)?;
+        }
         if doc.pages.is_empty() {
             self.transition(doc, "OCR", test)?;
-            doc.pages = pdf.ocr(&path, &self.config)?;
-            if !test { self.store.save(doc)?; }
+            let pages = pdf.ocr(&path, &self.config)?;
+            self.check_source(doc)?;
+            crate::pdf::validate_pages(&pages)?;
+            doc.pages = pages;
+            if !test {
+                self.store.save(doc)?;
+            }
         }
         self.check_cancel()?;
         if self.config.ocr.llm_correction && doc.corrected_pages.is_empty() {
             self.transition(doc, "correcting", test)?;
-            doc.corrected_pages = llm.correct(&doc.pages)?;
-            if !test { self.store.save(doc)?; }
+            let corrected_pages = if self.config.ocr.use_vision_when_available
+                && llm.supports_vision()?
+            {
+                self.status("OCR correction uses rendered page-image evidence. Model interpretations, including numbers, still require review.");
+                let workspace = self.app_dir.join("work");
+                std::fs::create_dir_all(&workspace)?;
+                index::canonical_directory(&workspace)?;
+                let mut corrected = Vec::with_capacity(doc.pages.len());
+                for page in &doc.pages {
+                    self.check_cancel()?;
+                    let preview = TemporaryPreview(
+                        workspace.join(format!(".scanpilot-vision-{}.png", uuid::Uuid::new_v4())),
+                    );
+                    // Reserve the random name without replacing any existing file.
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&preview.0)?;
+                    pdf.preview(&path, page.number, 1.5, &preview.0)?;
+                    self.check_source(doc)?;
+                    ensure!(
+                        std::fs::metadata(&preview.0)?.len() <= 16 * 1024 * 1024,
+                        "Rendered page image exceeds the 16 MiB correction limit"
+                    );
+                    let png = std::fs::read(&preview.0)?;
+                    corrected.push(llm.correct_with_image(page, &png)?);
+                    self.check_source(doc)?;
+                    // Only one rendered image is retained at a time; Drop cleans
+                    // up on success, cancellation, and every error path.
+                }
+                corrected
+            } else {
+                self.status("OCR correction uses text evidence only; no page-image verification is claimed.");
+                llm.correct(&doc.pages)?
+            };
+            self.check_source(doc)?;
+            crate::pdf::validate_pages(&corrected_pages)?;
+            ensure!(
+                corrected_pages.len() == doc.pages.len()
+                    && corrected_pages.iter().zip(&doc.pages).all(
+                        |(corrected, original)| corrected.number == original.number
+                            && corrected.lines.len() == original.lines.len()
+                            && corrected
+                                .lines
+                                .iter()
+                                .zip(&original.lines)
+                                .all(|(a, b)| a.id == b.id)
+                    ),
+                "Corrected OCR does not cover every original page and line"
+            );
+            doc.corrected_pages = corrected_pages;
+            if !test {
+                self.store.save(doc)?;
+            }
         }
         self.check_cancel()?;
-        let pages = if self.config.ocr.llm_correction { &doc.corrected_pages } else { &doc.pages };
+        let pages = if self.config.ocr.llm_correction {
+            &doc.corrected_pages
+        } else {
+            &doc.pages
+        };
         if doc.metadata.is_none() {
             let pages = pages.clone();
             self.transition(doc, "analyzing", test)?;
-            let metadata = llm.analyze(&pages)?;
+            let mut metadata = llm.analyze(&pages)?;
+            if metadata.document_date.is_none() {
+                metadata.document_date = naming::explicit_document_date(&pages);
+            }
+            self.check_source(doc)?;
             doc.names = naming::generate(&metadata, &doc.fallback_date, &self.config.naming)?;
             doc.metadata = Some(metadata);
-            if !test { self.store.save(doc)?; }
+            if !test {
+                self.store.save(doc)?;
+            }
         }
         self.check_cancel()?;
-        if self.config.ocr.replace_pdf_text_layer && !test && doc.original_hash == doc.current_hash {
+        if self.config.ocr.replace_pdf_text_layer && !test && doc.original_hash == doc.current_hash
+        {
+            self.check_source(doc)?;
             self.transition(doc, "rewriting", test)?;
-            let corrected = if self.config.ocr.llm_correction { &doc.corrected_pages } else { &doc.pages };
+            let corrected = if self.config.ocr.llm_correction {
+                &doc.corrected_pages
+            } else {
+                &doc.pages
+            };
             pdf.rewrite(&path, corrected, &self.config)?;
             doc.current_hash = filing::hash_file(&path)?;
             self.store.save(doc)?;
@@ -314,133 +797,451 @@ impl Worker {
         if !test {
             doc.duplicate_paths = self.store.hash_matches(&doc.original_hash, &doc.id)?;
             if doc.current_hash != doc.original_hash {
-                doc.duplicate_paths.extend(self.store.hash_matches(&doc.current_hash, &doc.id)?);
+                doc.duplicate_paths
+                    .extend(self.store.hash_matches(&doc.current_hash, &doc.id)?);
             }
-            doc.duplicate_paths.retain(|p| Path::new(p).exists() && p != &doc.path);
-            doc.duplicate_paths.sort(); doc.duplicate_paths.dedup();
-            self.transition(doc, "renaming", false)?;
-            let source = PathBuf::from(&doc.path);
-            let desired = naming::available_path(source.parent().context("No parent folder")?,
-                doc.names.first().context("No valid filename")?, self.config.naming.max_filename_chars, Some(&source))?;
-            if desired != source { filing::move_document(&self.store, doc, &desired, "rename")?; }
+            doc.duplicate_paths.retain(|p| {
+                p != &doc.path
+                    && !index::is_reparse(Path::new(p))
+                    && filing::hash_file(Path::new(p))
+                        .is_ok_and(|hash| hash == doc.original_hash || hash == doc.current_hash)
+            });
+            doc.duplicate_paths.sort();
+            doc.duplicate_paths.dedup();
+            let already_renamed = self.store.operations()?.iter().any(|operation| {
+                operation.document_id == doc.id
+                    && operation.kind == "rename"
+                    && operation.status == "completed"
+                    && operation.hash == doc.current_hash
+                    && operation.destination == doc.path
+            });
+            if !already_renamed {
+                self.transition(doc, "renaming", false)?;
+                let source = PathBuf::from(&doc.path);
+                let desired = naming::available_path(
+                    source.parent().context("No parent folder")?,
+                    doc.names.first().context("No valid filename")?,
+                    self.config.naming.max_filename_chars,
+                    Some(&source),
+                )?;
+                if desired != source {
+                    filing::move_document(&self.store, doc, &desired, "rename")?;
+                }
+            }
         }
         self.check_cancel()?;
         self.transition(doc, "classifying", test)?;
         let metadata = doc.metadata.as_ref().context("No metadata")?;
-        let candidates = index::retrieve(&self.directories, metadata, self.config.archive.candidate_limit);
-        doc.destinations = if candidates.is_empty() { vec![] } else { llm.rank(metadata, &candidates)? };
+        let mut classification_error = None;
+        let candidates = if self.config.archive.use_embeddings {
+            match crate::embedding::retrieve(
+                &self.config,
+                &self.app_dir,
+                metadata,
+                &self.directories,
+                self.config.archive.candidate_limit,
+            ) {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    classification_error = Some(format!(
+                        "Renaming succeeded, but embedding destination retrieval failed: {error:#}. Select an installed embedding model or disable embeddings, then retry suggestions. No lexical fallback was used."
+                    ));
+                    vec![]
+                }
+            }
+        } else {
+            index::retrieve(
+                &self.directories,
+                metadata,
+                self.config.archive.candidate_limit,
+            )
+        };
+        doc.destinations = if candidates.is_empty() {
+            vec![]
+        } else {
+            match llm.rank(metadata, &candidates) {
+                Ok(destinations) => index::refine_destinations(&candidates, metadata, destinations),
+                Err(error) => {
+                    classification_error = Some(format!(
+                        "Renaming succeeded, but destination suggestions failed: {error:#}. Retry suggestions or select an archive folder manually."
+                    ));
+                    vec![]
+                }
+            }
+        };
         // Model-provided identifiers are never filesystem authority.
-        doc.destinations.retain(|d| self.directories.iter().any(|known|
-            known.id == d.directory_id && known.path.to_string_lossy() == d.path));
-        doc.status = if doc.duplicate_paths.is_empty() { "ready_to_file" } else { "duplicate" }.into();
-        doc.error = None; doc.attempts = 0;
+        doc.destinations.retain(|d| {
+            candidates
+                .iter()
+                .any(|known| known.id == d.directory_id && known.path.to_string_lossy() == d.path)
+                && index::preview_destination(&self.config, d).is_ok()
+        });
+        self.check_cancel()?;
+        self.check_source(doc)?;
+        doc.status = if doc.duplicate_paths.is_empty() {
+            "ready_to_file"
+        } else {
+            "duplicate"
+        }
+        .into();
+        doc.error = classification_error;
+        doc.attempts = 0;
+        doc.retry_after = 0;
         if !test {
             self.store.save(doc)?;
-            if self.config.notifications.enabled &&
-                ((doc.status == "duplicate" && self.config.notifications.on_duplicate) ||
-                 (doc.status != "duplicate" && self.config.notifications.on_rename)) {
-                let name = Path::new(&doc.path).file_name().unwrap_or_default().to_string_lossy();
-                let folder = doc.destinations.first().map(|d| d.path.as_str()).unwrap_or("Choose a destination in ScanPilot");
-                let _ = crate::platform::notify(&self.app_dir, &doc.id, "ScanPilot: ready for review", &format!("{name}\n{folder}"));
+            if self.config.notifications.enabled
+                && ((doc.status == "duplicate" && self.config.notifications.on_duplicate)
+                    || (doc.status != "duplicate" && self.config.notifications.on_rename))
+            {
+                let name = Path::new(&doc.path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let folder = doc
+                    .destinations
+                    .first()
+                    .map(|d| d.path.as_str())
+                    .unwrap_or("Choose a destination in ScanPilot");
+                let _ = crate::platform::notify(
+                    &self.app_dir,
+                    &doc.id,
+                    "ScanPilot: ready for review",
+                    &format!("{name}\n{folder}"),
+                );
             }
         }
         Ok(())
     }
     fn find(&self, id: &str) -> Result<Document> {
-        self.store.documents()?.into_iter().find(|d| d.id == id).context("Document no longer exists")
+        self.store
+            .documents()?
+            .into_iter()
+            .find(|d| d.id == id)
+            .context("Document no longer exists")
     }
+
+    fn test_with_config(&mut self, path: &Path, config: Config) -> Result<()> {
+        config.validate()?;
+        let pdf = PortablePdf::new(&self.app_dir);
+        let llm = Ollama::new(&config, &self.app_dir)?;
+        let _cancellation = CancellationBridge::new(
+            self.stopped.clone(),
+            vec![pdf.cancellation_handle(), llm.cancellation_handle()],
+        );
+        self.test_with_config_and_backends(path, config, &pdf, &llm)
+    }
+
+    fn test_with_config_and_backends(
+        &mut self,
+        path: &Path,
+        config: Config,
+        pdf: &dyn PdfBackend,
+        llm: &dyn LlmBackend,
+    ) -> Result<()> {
+        config.validate()?;
+        let directories = index::build(&config, &self.app_dir)?;
+        let saved_config = std::mem::replace(&mut self.config, config);
+        let saved_directories = std::mem::replace(&mut self.directories, directories);
+        let result = (|| -> Result<()> {
+            let before = filing::hash_file(path)?;
+            let mut document = Document::new(path, before.clone());
+            if let Err(error) = self.process_with_backends(&mut document, true, pdf, llm) {
+                document.status = "failed".into();
+                document.error = Some(format!("{error:#}"));
+            }
+            if filing::hash_file(path)? != before {
+                document.status = "failed".into();
+                document.error = Some("The test input changed during processing. No rename, filing, or text replacement was requested.".into());
+            }
+            let _ = self.events.send(Event::TestResult(document));
+            Ok(())
+        })();
+        self.config = saved_config;
+        self.directories = saved_directories;
+        result
+    }
+
     fn command(&mut self, command: Command) -> Result<()> {
         match command {
             Command::Configure(config) => {
                 config.validate()?;
                 if config.general.setup_complete {
-                    if !config.inbox.path.is_dir() { bail!("Choose an existing inbox directory"); }
-                    if config.ollama.analysis_model.is_empty() { bail!("Select an installed Ollama model"); }
+                    if !config.inbox.path.is_dir() {
+                        bail!("Choose an existing inbox directory");
+                    }
+                    if config.ollama.analysis_model.is_empty() {
+                        bail!("Select an installed Ollama model");
+                    }
                 }
-                crate::platform::set_autostart(config.general.autostart, &std::env::current_exe()?)?;
+                crate::platform::set_autostart(
+                    config.general.autostart,
+                    &std::env::current_exe()?,
+                )?;
                 config.save(&self.app_dir)?;
                 self.config = config;
-                self.stable.clear(); self.refresh_index();
+                self.stable.clear();
+                self.observed.clear();
+                self.skipped.clear();
+                if !self.config.inbox.process_existing {
+                    self.skipped.extend(self.inbox_files());
+                }
+                self.refresh_index();
                 self.last_scan = Instant::now() - Duration::from_secs(3600);
                 self.status("Settings saved. Future jobs use the new settings.");
             }
-            Command::Pause(value) => { self.paused = value; self.status(if value { "Monitoring paused" } else { "Monitoring resumed" }); }
+            Command::Pause(value) => {
+                self.paused = value;
+                self.status(if value {
+                    "Monitoring paused"
+                } else {
+                    "Monitoring resumed"
+                });
+            }
             Command::Refresh => self.refresh_index(),
             Command::DiscoverModels => {
-                let models = Ollama::new(&self.config,&self.app_dir)?.models()?;
+                let models = Ollama::new(&self.config, &self.app_dir)?.models()?;
                 let _ = self.events.send(Event::Models(models));
             }
             Command::Retry(id) => {
                 let mut doc = self.find(&id)?;
-                doc.status = "queued".into(); doc.error = None; doc.attempts = 0; doc.retry_after = 0;
+                self.ensure_inbox_document(&doc)?;
+                self.ensure_no_pending_operations(&doc.id)?;
+                doc.status = "queued".into();
+                doc.error = None;
+                doc.attempts = 0;
+                doc.retry_after = 0;
                 self.store.save(&doc)?;
             }
             Command::Reanalyze(id) => {
                 let mut doc = self.find(&id)?;
+                self.ensure_inbox_document(&doc)?;
+                self.ensure_no_pending_operations(&doc.id)?;
                 // Preserve OCR; explicit reanalysis discards only model-derived stages.
-                doc.corrected_pages.clear(); doc.metadata = None; doc.names.clear(); doc.destinations.clear();
-                doc.status = "queued".into(); doc.error = None; doc.attempts = 0; doc.retry_after = 0;
+                doc.corrected_pages.clear();
+                doc.metadata = None;
+                doc.names.clear();
+                doc.destinations.clear();
+                doc.status = "queued".into();
+                doc.error = None;
+                doc.attempts = 0;
+                doc.retry_after = 0;
                 self.store.save(&doc)?;
             }
             Command::Rename { id, name } => {
                 let mut doc = self.find(&id)?;
+                self.ensure_no_pending_operations(&doc.id)?;
+                self.check_source(&doc)?;
                 let source = PathBuf::from(&doc.path);
-                let name = naming::validate_manual(&name,self.config.naming.max_filename_chars)?;
-                let target = naming::available_path(source.parent().context("No source parent")?,&name,
-                    self.config.naming.max_filename_chars,Some(&source))?;
-                if source != target { filing::move_document(&self.store,&mut doc,&target,"rename")?; }
+                let name = naming::validate_manual(&name, self.config.naming.max_filename_chars)?;
+                let target = naming::available_path(
+                    source.parent().context("No source parent")?,
+                    &name,
+                    self.config.naming.max_filename_chars,
+                    Some(&source),
+                )?;
+                if source != target {
+                    filing::move_document(&self.store, &mut doc, &target, "rename")?;
+                }
                 self.store.save(&doc)?;
             }
-            Command::File { id, destination, approve_new } => {
+            Command::File {
+                id,
+                destination,
+                approve_new,
+            } => {
                 let mut doc = self.find(&id)?;
-                if !["ready_to_file","duplicate"].contains(&doc.status.as_str()) {
+                self.ensure_inbox_document(&doc)?;
+                self.ensure_no_pending_operations(&doc.id)?;
+                self.check_source(&doc)?;
+                if !["ready_to_file", "duplicate"].contains(&doc.status.as_str()) {
                     bail!("Only fully analyzed documents can be filed");
                 }
                 // Manual picker returns an existing allowed directory, never unrestricted model paths.
-                let folder = index::validate_destination(&self.config,&destination,approve_new)?;
+                let (folder, created) = index::validate_destination_with_created(
+                    &self.config,
+                    &destination,
+                    approve_new,
+                )?;
+                for directory in created {
+                    self.store.save_operation(&Operation {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        document_id: doc.id.clone(),
+                        kind: "mkdir".into(),
+                        source: String::new(),
+                        destination: directory.to_string_lossy().into(),
+                        hash: String::new(),
+                        status: "completed".into(),
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                    })?;
+                }
                 let source = PathBuf::from(&doc.path);
                 let name = source.file_name().context("No filename")?.to_string_lossy();
-                let target = naming::available_path(&folder,&name,self.config.naming.max_filename_chars,None)?;
-                filing::move_document(&self.store,&mut doc,&target,"move")?;
+                let target = naming::available_path(
+                    &folder,
+                    &name,
+                    self.config.naming.max_filename_chars,
+                    None,
+                )?;
+                filing::move_document(&self.store, &mut doc, &target, "move")?;
                 doc.status = "filed".into();
                 self.store.save(&doc)?;
             }
-            Command::Undo(id) => { filing::undo(&self.store,&id)?; }
+            Command::Undo(id) => {
+                filing::undo(&self.store, &id)?;
+            }
+            Command::UndoTo { operation_id, path } => {
+                filing::undo_to(&self.store, &operation_id, &path)?;
+            }
+            Command::Recycle { id } => {
+                let mut doc = self.find(&id)?;
+                ensure!(
+                    doc.status == "duplicate",
+                    "Only an explicitly selected duplicate can be recycled"
+                );
+                self.ensure_inbox_document(&doc)?;
+                self.ensure_no_pending_operations(&doc.id)?;
+                self.check_source(&doc)?;
+                ensure!(
+                    doc.duplicate_paths
+                        .iter()
+                        .any(|path| Path::new(path) != Path::new(&doc.path)
+                            && !index::is_reparse(Path::new(path))
+                            && filing::hash_file(Path::new(path)).is_ok_and(|hash| hash
+                                == doc.current_hash
+                                || hash == doc.original_hash)),
+                    "No verified duplicate remains; compare the files again before recycling"
+                );
+                trash::delete(&doc.path).context("Move duplicate to the Windows Recycle Bin")?;
+                doc.status = "deleted".into();
+                doc.error = None;
+                self.store.remove_hash(Path::new(&doc.path))?;
+                self.store.save(&doc)?;
+            }
             Command::Test(path) => {
-                let mut doc = Document::new(&path,filing::hash_file(&path)?);
-                if let Err(e) = self.process(&mut doc,true) {
-                    doc.status = "failed".into(); doc.error = Some(format!("{e:#}"));
-                }
-                let _ = self.events.send(Event::TestResult(doc));
+                self.test_with_config(&path, self.config.clone())?;
+            }
+            Command::TestWithConfig { path, config } => {
+                self.test_with_config(&path, config)?;
             }
             Command::HashScan => {
+                ensure!(
+                    self.config.archive.hash_scan_enabled,
+                    "Archive hash scanning is disabled. Enable archive.hash_scan_enabled before starting a scan."
+                );
                 self.status("Scanning archive PDF hashes locally. No filenames or PDF content are sent to Ollama.");
                 let mut count = 0;
                 let mut failures = 0;
                 let mut seen = HashSet::new();
+                let indexed_paths: HashSet<_> = self
+                    .directories
+                    .iter()
+                    .map(|directory| &directory.path)
+                    .collect();
+                for root in &self.config.archive.roots {
+                    self.store.set_hash_scan_coverage(
+                        &index::canonical_directory(root)?,
+                        false,
+                        0,
+                    )?;
+                }
                 for dir in &self.directories {
-                    for entry in std::fs::read_dir(&dir.path)?.filter_map(Result::ok) {
-                        if self.stopped.load(Ordering::Relaxed) { bail!("Hash scan cancelled; coverage is incomplete"); }
+                    let entries = match std::fs::read_dir(&dir.path) {
+                        Ok(entries) => entries,
+                        Err(_) => {
+                            failures += 1;
+                            continue;
+                        }
+                    };
+                    for entry in entries {
+                        let entry = match entry {
+                            Ok(entry) => entry,
+                            Err(_) => {
+                                failures += 1;
+                                continue;
+                            }
+                        };
+                        if self.stopped.load(Ordering::Relaxed) {
+                            bail!("Hash scan cancelled; coverage is incomplete");
+                        }
                         let path = entry.path();
-                        if !entry.file_type()?.is_file() || !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf")) ||
-                            !seen.insert(path.clone()) { continue; }
+                        let file_type = match entry.file_type() {
+                            Ok(file_type) => file_type,
+                            Err(_) => {
+                                failures += 1;
+                                continue;
+                            }
+                        };
+                        if file_type.is_dir()
+                            && !index::is_reparse(&path)
+                            && !index::excluded(&self.config, &path, Some(&self.app_dir))
+                            && !indexed_paths.contains(&path)
+                        {
+                            // Inaccessible or newly created unindexed subtrees
+                            // must never be reported as complete hash coverage.
+                            failures += 1;
+                        }
+                        if !file_type.is_file()
+                            || index::is_reparse(&path)
+                            || entry
+                                .file_name()
+                                .to_string_lossy()
+                                .to_lowercase()
+                                .starts_with(".scanpilot-")
+                            || !path
+                                .extension()
+                                .is_some_and(|x| x.eq_ignore_ascii_case("pdf"))
+                            || !seen.insert(path.clone())
+                        {
+                            continue;
+                        }
+                        if count >= 10_000 {
+                            bail!(
+                                "Archive hash scan reached the 10,000-file resource budget; coverage is incomplete"
+                            );
+                        }
                         match filing::hash_file(&path) {
                             Ok(hash) => {
-                                let mut doc = Document::new(&path,hash);
-                                doc.id = format!("archive-{}", doc.current_hash);
+                                let mut doc = Document::new(&path, hash.clone());
                                 doc.status = "filed".into();
-                                if !self.store.documents()?.iter().any(|d| d.path == doc.path) {
+                                if let Some(mut tracked) = self
+                                    .store
+                                    .documents()?
+                                    .into_iter()
+                                    .find(|d| d.path == doc.path)
+                                {
+                                    if tracked.current_hash != hash {
+                                        // Archived bytes changed externally: retain identity/history,
+                                        // but do not attribute obsolete byte hashes to this path.
+                                        tracked.current_hash = hash.clone();
+                                        tracked.pages.clear();
+                                        tracked.corrected_pages.clear();
+                                        tracked.metadata = None;
+                                        tracked.names.clear();
+                                        tracked.destinations.clear();
+                                        self.store.save(&tracked)?;
+                                    }
+                                } else {
                                     // Stable path identity allows multiple archived copies of a hash.
-                                    use sha2::{Digest,Sha256};
-                                    doc.id = format!("archive-{:x}",Sha256::digest(doc.path.as_bytes()));
+                                    use sha2::{Digest, Sha256};
+                                    doc.id = format!(
+                                        "archive-{:x}",
+                                        Sha256::digest(doc.path.as_bytes())
+                                    );
                                     self.store.save(&doc)?;
                                 }
+                                self.store.index_hash(&path, &hash)?;
                                 count += 1;
                             }
                             Err(_) => failures += 1,
                         }
                         std::thread::sleep(Duration::from_millis(10));
                     }
+                }
+                for root in &self.config.archive.roots {
+                    let root = index::canonical_directory(root)?;
+                    let scanned = seen.iter().filter(|path| path.starts_with(&root)).count();
+                    self.store
+                        .set_hash_scan_coverage(&root, failures == 0, scanned)?;
                 }
                 self.status(format!("Archive hash scan: {count} PDFs indexed, {failures} unreadable. Coverage is a point-in-time scan."));
             }
@@ -449,32 +1250,738 @@ impl Worker {
                     let result = (|| -> Result<()> {
                         filing::validate_pdf(&path)?;
                         let canonical = path.canonicalize()?;
-                        if canonical.parent() == Some(self.config.inbox.path.canonicalize()?.as_path()) { return Ok(()); }
-                        let mut doc = Document::new(&path,filing::hash_file(&path)?);
-                        let raw = path.file_name().context("No source filename")?.to_string_lossy();
-                        let safe = naming::sanitize(raw.trim_end_matches(".pdf").trim_end_matches(".PDF"));
-                        let name = format!("{safe}.pdf");
-                        let target = naming::available_path(&self.config.inbox.path,&name,self.config.naming.max_filename_chars,None)?;
-                        if copy {
-                            let mut input = std::fs::File::open(&path)?;
-                            let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&target)?;
-                            std::io::copy(&mut input,&mut output)?; output.sync_all()?;
-                            if filing::hash_file(&target)? != doc.current_hash {
-                                let _ = std::fs::remove_file(&target);
-                                bail!("Import copy verification failed");
-                            }
-                            doc.path = target.to_string_lossy().into();
-                        } else {
-                            filing::move_document(&self.store,&mut doc,&target,"import")?;
+                        if canonical.parent()
+                            == Some(self.config.inbox.path.canonicalize()?.as_path())
+                        {
+                            return Ok(());
                         }
-                        doc.status = "queued".into(); self.store.save(&doc)?;
+                        let mut doc = Document::new(&canonical, filing::hash_file(&canonical)?);
+                        let raw = path
+                            .file_stem()
+                            .context("No source filename")?
+                            .to_string_lossy();
+                        let safe = naming::sanitize(&raw);
+                        let name = format!("{safe}.pdf");
+                        let target = naming::available_path(
+                            &self.config.inbox.path,
+                            &name,
+                            self.config.naming.max_filename_chars,
+                            None,
+                        )?;
+                        doc.status = "importing".into();
+                        self.store.save(&doc)?;
+                        if copy {
+                            filing::copy_document(&self.store, &mut doc, &target)?;
+                        } else {
+                            filing::move_document(&self.store, &mut doc, &target, "import")?;
+                        }
+                        doc.status = "queued".into();
+                        self.store.save(&doc)?;
                         Ok(())
                     })();
-                    if let Err(e) = result { self.error(format!("Import {}: {e:#}",path.display())); }
+                    if let Err(e) = result {
+                        self.error(format!("Import {}: {e:#}", path.display()));
+                    }
                 }
             }
             Command::Preview { .. } | Command::Exit => {}
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Metadata, OcrLine, OcrPage};
+    use std::{fs, sync::atomic::AtomicUsize};
+
+    fn pdf_bytes(marker: char) -> Vec<u8> {
+        let mut bytes = b"%PDF-1.4\n".to_vec();
+        let objects = [
+            format!("<< /Type /Catalog /Pages 2 0 R /Marker ({marker}) >>"),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".into(),
+        ];
+        let mut offsets = vec![0];
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(bytes.len());
+            bytes.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+        }
+        let xref = bytes.len();
+        bytes.extend_from_slice(b"xref\n0 4\n0000000000 65535 f \n");
+        for offset in &offsets[1..] {
+            bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        bytes.extend_from_slice(
+            format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        );
+        bytes
+    }
+
+    fn page() -> OcrPage {
+        OcrPage {
+            number: 1,
+            width: 100.0,
+            height: 100.0,
+            original_text: "old OCR".into(),
+            lines: vec![OcrLine {
+                id: "p1-l1".into(),
+                text: "Synthetic invoice 123".into(),
+                bbox: [1.0, 1.0, 90.0, 10.0],
+            }],
+        }
+    }
+
+    struct MockPdf {
+        calls: AtomicUsize,
+        rewrites: AtomicUsize,
+        mutate_during_ocr: bool,
+        previews: AtomicUsize,
+        render_preview: bool,
+    }
+    impl MockPdf {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                rewrites: AtomicUsize::new(0),
+                mutate_during_ocr: false,
+                previews: AtomicUsize::new(0),
+                render_preview: false,
+            }
+        }
+    }
+    impl PdfBackend for MockPdf {
+        fn ocr(&self, path: &Path, _: &Config) -> Result<Vec<OcrPage>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.mutate_during_ocr {
+                fs::write(path, pdf_bytes('B'))?;
+            }
+            Ok(vec![page()])
+        }
+        fn preview(&self, _: &Path, _: usize, zoom: f32, output: &Path) -> Result<()> {
+            ensure!(self.render_preview, "Preview is not used by this test");
+            assert_eq!(zoom, 1.5);
+            self.previews.fetch_add(1, Ordering::SeqCst);
+            fs::write(output, b"\x89PNG\r\n\x1a\nsynthetic page image")?;
+            Ok(())
+        }
+        fn rewrite(&self, path: &Path, _: &[OcrPage], _: &Config) -> Result<()> {
+            self.rewrites.fetch_add(1, Ordering::SeqCst);
+            fs::write(path, pdf_bytes('R'))?;
+            Ok(())
+        }
+    }
+
+    struct MockLlm {
+        analyses: AtomicUsize,
+        corrections: AtomicUsize,
+        rankings: AtomicUsize,
+        fail_rank: AtomicBool,
+        fail_analysis: bool,
+        vision: bool,
+        image_calls: AtomicUsize,
+        fail_image: bool,
+    }
+    impl MockLlm {
+        fn new() -> Self {
+            Self {
+                analyses: AtomicUsize::new(0),
+                corrections: AtomicUsize::new(0),
+                rankings: AtomicUsize::new(0),
+                fail_rank: AtomicBool::new(false),
+                fail_analysis: false,
+                vision: false,
+                image_calls: AtomicUsize::new(0),
+                fail_image: false,
+            }
+        }
+    }
+    impl LlmBackend for MockLlm {
+        fn supports_vision(&self) -> Result<bool> {
+            Ok(self.vision)
+        }
+        fn correct_with_image(&self, page: &OcrPage, png: &[u8]) -> Result<OcrPage> {
+            self.image_calls.fetch_add(1, Ordering::SeqCst);
+            ensure!(!self.fail_image, "Mock image correction failed");
+            ensure!(
+                png.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "Missing rendered evidence"
+            );
+            Ok(page.clone())
+        }
+        fn models(&self) -> Result<Vec<String>> {
+            Ok(vec!["mock".into()])
+        }
+        fn correct(&self, pages: &[OcrPage]) -> Result<Vec<OcrPage>> {
+            self.corrections.fetch_add(1, Ordering::SeqCst);
+            Ok(pages.to_vec())
+        }
+        fn analyze(&self, _: &[OcrPage]) -> Result<Metadata> {
+            self.analyses.fetch_add(1, Ordering::SeqCst);
+            ensure!(!self.fail_analysis, "Mock Ollama is offline");
+            Ok(Metadata {
+                description: "Synthetic invoice".into(),
+                document_date: Some("2026-12-25".into()),
+                ..Default::default()
+            })
+        }
+        fn rank(&self, _: &Metadata, dirs: &[index::Directory]) -> Result<Vec<Destination>> {
+            self.rankings.fetch_add(1, Ordering::SeqCst);
+            ensure!(
+                !self.fail_rank.load(Ordering::SeqCst),
+                "Mock classification failed"
+            );
+            Ok(dirs
+                .first()
+                .map(|directory| Destination {
+                    directory_id: directory.id.clone(),
+                    path: directory.path.to_string_lossy().into(),
+                    reason: "Synthetic archive".into(),
+                    new_components: vec![],
+                })
+                .into_iter()
+                .collect())
+        }
+    }
+
+    fn worker() -> Result<(tempfile::TempDir, Worker)> {
+        let temporary = tempfile::tempdir()?;
+        let app_dir = temporary.path().join("app");
+        let inbox = temporary.path().join("inbox");
+        let archive = temporary.path().join("archive");
+        for directory in [&app_dir, &inbox, &archive] {
+            fs::create_dir(directory)?;
+        }
+        let mut config = Config::default();
+        config.inbox.path = inbox;
+        config.inbox.settle_seconds = 1;
+        config.archive.roots = vec![archive];
+        config.notifications.enabled = false;
+        config.ocr.use_vision_when_available = false;
+        let (events, _receiver) = mpsc::channel();
+        let store = Store::open(&app_dir.join("state.db"))?;
+        let directories = index::build(&config, &app_dir)?;
+        Ok((
+            temporary,
+            Worker {
+                app_dir,
+                config,
+                store,
+                events,
+                stopped: Arc::new(AtomicBool::new(false)),
+                paused: false,
+                directories,
+                stable: HashMap::new(),
+                skipped: HashSet::new(),
+                observed: HashMap::new(),
+                last_scan: Instant::now(),
+                last_index: Instant::now(),
+            },
+        ))
+    }
+
+    fn discover(worker: &mut Worker) -> Result<()> {
+        worker.reconcile()?;
+        for signature in worker.stable.values_mut() {
+            signature.2 = Instant::now() - Duration::from_secs(2);
+        }
+        worker.reconcile()
+    }
+
+    #[test]
+    fn reconciliation_handles_incomplete_arrivals_duplicates_and_app_temporary_files() -> Result<()>
+    {
+        let (_temporary, mut worker) = worker()?;
+        let path = worker.config.inbox.path.join("scan.PDF");
+        fs::write(&path, b"%PDF-1.4\nunfinished")?;
+        fs::write(
+            worker.config.inbox.path.join(".scanpilot-crash.pdf"),
+            pdf_bytes('T'),
+        )?;
+        fs::write(worker.config.inbox.path.join("not-a-pdf.txt"), b"ignored")?;
+        discover(&mut worker)?;
+        assert!(worker.store.documents()?.is_empty());
+        fs::write(&path, pdf_bytes('A'))?;
+        discover(&mut worker)?;
+        discover(&mut worker)?;
+        assert_eq!(worker.store.documents()?.len(), 1);
+        let first = worker.store.documents()?.remove(0);
+        fs::write(
+            worker.config.inbox.path.join("duplicate.pdf"),
+            pdf_bytes('A'),
+        )?;
+        discover(&mut worker)?;
+        let documents = worker.store.documents()?;
+        assert_eq!(documents.len(), 2);
+        assert_eq!(
+            worker
+                .store
+                .hash_matches(&first.current_hash, &first.id)?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_detects_same_second_changes_and_preserves_original_hash_and_date() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        let path = worker.config.inbox.path.join("scan.pdf");
+        fs::write(&path, pdf_bytes('A'))?;
+        discover(&mut worker)?;
+        let original = worker.store.documents()?.remove(0);
+        let canonical = path.canonicalize()?;
+        let old_time = worker.observed[&canonical].1;
+        let seconds = old_time.duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
+        let changed_time = SystemTime::UNIX_EPOCH + Duration::new(seconds, 999_999_900);
+        fs::write(&path, pdf_bytes('B'))?;
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(changed_time)?;
+        discover(&mut worker)?;
+        let updated = worker.store.documents()?.remove(0);
+        assert_eq!(updated.id, original.id);
+        assert_eq!(updated.original_hash, original.original_hash);
+        assert_eq!(updated.fallback_date, original.fallback_date);
+        assert_ne!(updated.current_hash, original.current_hash);
+        assert!(updated.pages.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn classifier_failure_preserves_rename_stages_and_manual_name_on_retry() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        let path = worker.config.inbox.path.join("scan.pdf");
+        fs::write(&path, pdf_bytes('A'))?;
+        discover(&mut worker)?;
+        let mut doc = worker.store.documents()?.remove(0);
+        let pdf = MockPdf::new();
+        let llm = MockLlm::new();
+        llm.fail_rank.store(true, Ordering::SeqCst);
+        worker.process_with_backends(&mut doc, false, &pdf, &llm)?;
+        assert_eq!(doc.status, "ready_to_file");
+        assert!(
+            doc.error
+                .as_deref()
+                .is_some_and(|error| error.contains("Renaming succeeded"))
+        );
+        assert!(doc.path.ends_with("2026-12-25 Synthetic invoice.pdf"));
+        assert_eq!(doc.pages.len(), 1);
+        assert!(doc.metadata.is_some());
+        worker.command(Command::Rename {
+            id: doc.id.clone(),
+            name: "Manual choice.pdf".into(),
+        })?;
+        worker.command(Command::Retry(doc.id.clone()))?;
+        let mut doc = worker.find(&doc.id)?;
+        llm.fail_rank.store(false, Ordering::SeqCst);
+        worker.process_with_backends(&mut doc, false, &pdf, &llm)?;
+        assert!(doc.path.ends_with("Manual choice.pdf"));
+        assert!(doc.error.is_none());
+        assert_eq!(pdf.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(llm.analyses.load(Ordering::SeqCst), 1);
+        assert_eq!(llm.corrections.load(Ordering::SeqCst), 1);
+        assert_eq!(llm.rankings.load(Ordering::SeqCst), 2);
+        discover(&mut worker)?;
+        assert_eq!(
+            worker.store.documents()?.len(),
+            1,
+            "Self-generated rename must not rediscover a new document"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_analysis_and_restart_reuse_completed_ocr() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        let path = worker.config.inbox.path.join("scan.pdf");
+        fs::write(&path, pdf_bytes('A'))?;
+        discover(&mut worker)?;
+        let mut doc = worker.store.documents()?.remove(0);
+        let pdf = MockPdf::new();
+        let mut offline = MockLlm::new();
+        offline.fail_analysis = true;
+        assert!(
+            worker
+                .process_with_backends(&mut doc, false, &pdf, &offline)
+                .is_err()
+        );
+        let mut persisted = Store::open(&worker.app_dir.join("state.db"))?
+            .documents()?
+            .remove(0);
+        assert_eq!(persisted.pages.len(), 1);
+        assert_eq!(persisted.corrected_pages.len(), 1);
+        let online = MockLlm::new();
+        worker.process_with_backends(&mut persisted, false, &pdf, &online)?;
+        assert_eq!(pdf.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(online.corrections.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn changing_source_during_ocr_discards_results_and_never_renames() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        let path = worker.config.inbox.path.join("scan.pdf");
+        fs::write(&path, pdf_bytes('A'))?;
+        discover(&mut worker)?;
+        let mut doc = worker.store.documents()?.remove(0);
+        let mut pdf = MockPdf::new();
+        pdf.mutate_during_ocr = true;
+        assert!(
+            worker
+                .process_with_backends(&mut doc, false, &pdf, &MockLlm::new())
+                .is_err()
+        );
+        assert!(doc.pages.is_empty());
+        assert!(path.exists());
+        assert!(worker.store.operations()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_mode_and_rewrite_retry_are_non_destructive_and_bounded() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        let path = worker.config.inbox.path.join("scan.pdf");
+        fs::write(&path, pdf_bytes('A'))?;
+        worker.config.ocr.replace_pdf_text_layer = true;
+        let mut sample = Document::new(&path, filing::hash_file(&path)?);
+        let original = sample.current_hash.clone();
+        let pdf = MockPdf::new();
+        let llm = MockLlm::new();
+        worker.process_with_backends(&mut sample, true, &pdf, &llm)?;
+        assert_eq!(filing::hash_file(&path)?, original);
+        assert!(worker.store.documents()?.is_empty());
+        assert!(worker.store.operations()?.is_empty());
+        assert_eq!(pdf.rewrites.load(Ordering::SeqCst), 0);
+        discover(&mut worker)?;
+        let mut doc = worker.store.documents()?.remove(0);
+        worker.process_with_backends(&mut doc, false, &pdf, &llm)?;
+        worker.command(Command::Retry(doc.id.clone()))?;
+        doc = worker.find(&doc.id)?;
+        worker.process_with_backends(&mut doc, false, &pdf, &llm)?;
+        assert_eq!(pdf.rewrites.load(Ordering::SeqCst), 1);
+        assert_eq!(doc.original_hash, original);
+        assert_ne!(doc.current_hash, doc.original_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn archive_scan_updates_stale_hashes_and_retry_rejects_archived_or_deleted_docs() -> Result<()>
+    {
+        let (_temporary, mut worker) = worker()?;
+        assert!(worker.command(Command::HashScan).is_err());
+        worker.config.archive.hash_scan_enabled = true;
+        let path = worker.config.archive.roots[0].join("archived.pdf");
+        fs::write(&path, pdf_bytes('A'))?;
+        worker.command(Command::HashScan)?;
+        let archived = worker.store.documents()?.remove(0);
+        assert_eq!(archived.status, "filed");
+        assert!(worker.command(Command::Retry(archived.id.clone())).is_err());
+        assert!(
+            worker
+                .command(Command::Reanalyze(archived.id.clone()))
+                .is_err()
+        );
+        assert!(
+            worker
+                .command(Command::Recycle {
+                    id: archived.id.clone()
+                })
+                .is_err()
+        );
+        fs::write(&path, pdf_bytes('B'))?;
+        worker.command(Command::HashScan)?;
+        let updated = worker.find(&archived.id)?;
+        assert_ne!(updated.current_hash, archived.current_hash);
+        assert_eq!(updated.id, archived.id);
+        assert!(worker.store.hash_scan_coverage()?[0].1);
+        fs::create_dir(worker.config.archive.roots[0].join("unindexed"))?;
+        worker.command(Command::HashScan)?;
+        assert!(
+            !worker.store.hash_scan_coverage()?[0].1,
+            "An unindexed subtree means coverage is incomplete"
+        );
+        worker.refresh_index();
+        worker.command(Command::HashScan)?;
+        assert!(worker.store.hash_scan_coverage()?[0].1);
+        let mut deleted =
+            Document::new(&worker.config.inbox.path.join("deleted.pdf"), "old".into());
+        deleted.status = "deleted".into();
+        worker.store.save(&deleted)?;
+        worker.reconcile()?;
+        assert_eq!(worker.find(&deleted.id)?.status, "deleted");
+        assert!(worker.command(Command::Retry(deleted.id.clone())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn embedding_failure_is_actionable_without_hidden_lexical_fallback() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        worker.config.archive.use_embeddings = true;
+        worker.config.ollama.embedding_model.clear();
+        let path = worker.config.inbox.path.join("scan.pdf");
+        fs::write(&path, pdf_bytes('A'))?;
+        discover(&mut worker)?;
+        let mut document = worker.store.documents()?.remove(0);
+        let llm = MockLlm::new();
+        worker.process_with_backends(&mut document, false, &MockPdf::new(), &llm)?;
+        assert_eq!(document.status, "ready_to_file");
+        assert!(document.destinations.is_empty());
+        assert!(
+            document
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("No lexical fallback"))
+        );
+        assert_eq!(llm.rankings.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn draft_test_restores_settings_and_index_on_success_and_error_without_writes() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        let path = worker.config.inbox.path.join("sample.pdf");
+        fs::write(&path, pdf_bytes('A'))?;
+        let hash = filing::hash_file(&path)?;
+        let saved_config = toml::to_string(&worker.config)?;
+        let saved_directories: Vec<_> = worker
+            .directories
+            .iter()
+            .map(|directory| directory.id.clone())
+            .collect();
+        let draft_archive = worker.app_dir.parent().unwrap().join("draft-archive");
+        fs::create_dir(&draft_archive)?;
+        let mut draft = worker.config.clone();
+        draft.general.setup_complete = true;
+        draft.archive.roots = vec![draft_archive.clone()];
+        draft.ocr.replace_pdf_text_layer = true;
+        draft.naming.template = "{year} Draft {description}".into();
+        let (sender, events) = mpsc::channel();
+        worker.events = sender;
+        let pdf = MockPdf::new();
+        worker.test_with_config_and_backends(&path, draft.clone(), &pdf, &MockLlm::new())?;
+        let result = events
+            .try_iter()
+            .find_map(|event| match event {
+                Event::TestResult(document) => Some(document),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(result.names[0], "2026 Draft Synthetic invoice.pdf");
+        assert_eq!(result.path, path.to_string_lossy());
+        assert_eq!(filing::hash_file(&path)?, hash);
+        assert_eq!(pdf.rewrites.load(Ordering::SeqCst), 0);
+        assert!(worker.store.documents()?.is_empty());
+        assert!(worker.store.operations()?.is_empty());
+        assert_eq!(fs::read_dir(draft_archive)?.count(), 0);
+        assert!(!worker.app_dir.join("config.toml").exists());
+        assert_eq!(toml::to_string(&worker.config)?, saved_config);
+        assert_eq!(
+            worker
+                .directories
+                .iter()
+                .map(|directory| directory.id.clone())
+                .collect::<Vec<_>>(),
+            saved_directories
+        );
+        assert!(
+            worker
+                .test_with_config_and_backends(
+                    &path.with_file_name("missing.pdf"),
+                    draft,
+                    &pdf,
+                    &MockLlm::new()
+                )
+                .is_err()
+        );
+        assert_eq!(toml::to_string(&worker.config)?, saved_config);
+        assert_eq!(
+            worker
+                .directories
+                .iter()
+                .map(|directory| directory.id.clone())
+                .collect::<Vec<_>>(),
+            saved_directories
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vision_correction_is_per_page_and_cleans_images_on_success_and_failure() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        worker.config.ocr.use_vision_when_available = true;
+        let path = worker.config.inbox.path.join("scan.pdf");
+        fs::write(&path, pdf_bytes('A'))?;
+        discover(&mut worker)?;
+        let mut document = worker.store.documents()?.remove(0);
+        document.pages = vec![
+            page(),
+            OcrPage {
+                number: 2,
+                lines: vec![],
+                ..page()
+            },
+        ];
+        worker.store.save(&document)?;
+        let mut pdf = MockPdf::new();
+        pdf.render_preview = true;
+        let mut llm = MockLlm::new();
+        llm.vision = true;
+        worker.process_with_backends(&mut document, false, &pdf, &llm)?;
+        assert_eq!(llm.image_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(llm.corrections.load(Ordering::SeqCst), 0);
+        assert_eq!(pdf.previews.load(Ordering::SeqCst), 2);
+        assert_eq!(document.corrected_pages.len(), 2);
+        assert_eq!(fs::read_dir(worker.app_dir.join("work"))?.count(), 0);
+        document.corrected_pages.clear();
+        worker.store.save(&document)?;
+        llm.fail_image = true;
+        assert!(
+            worker
+                .process_with_backends(&mut document, false, &pdf, &llm)
+                .is_err()
+        );
+        assert!(document.corrected_pages.is_empty());
+        assert!(
+            worker.find(&document.id)?.corrected_pages.is_empty(),
+            "Partial image corrections must not be persisted"
+        );
+        assert_eq!(fs::read_dir(worker.app_dir.join("work"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_journal_blocks_retry_and_recycle_requires_a_surviving_duplicate() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        let path = worker.config.inbox.path.join("scan.pdf");
+        fs::write(&path, pdf_bytes('A'))?;
+        discover(&mut worker)?;
+        let mut document = worker.store.documents()?.remove(0);
+        document.status = "duplicate".into();
+        document.duplicate_paths = vec![
+            worker.config.archive.roots[0]
+                .join("missing.pdf")
+                .to_string_lossy()
+                .into(),
+        ];
+        worker.store.save(&document)?;
+        assert!(
+            worker
+                .command(Command::Recycle {
+                    id: document.id.clone()
+                })
+                .is_err()
+        );
+        assert!(
+            path.exists(),
+            "A stale duplicate flag must never be enough to delete"
+        );
+        let operation = Operation {
+            id: uuid::Uuid::new_v4().to_string(),
+            document_id: document.id.clone(),
+            kind: "rename".into(),
+            source: document.path.clone(),
+            destination: worker
+                .config
+                .inbox
+                .path
+                .join("target.pdf")
+                .to_string_lossy()
+                .into(),
+            hash: document.current_hash.clone(),
+            status: "copied".into(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        };
+        worker.store.save_operation(&operation)?;
+        assert!(worker.command(Command::Retry(document.id.clone())).is_err());
+        assert!(
+            worker
+                .command(Command::Reanalyze(document.id.clone()))
+                .is_err()
+        );
+        assert!(
+            worker
+                .command(Command::Rename {
+                    id: document.id.clone(),
+                    name: "Other.pdf".into()
+                })
+                .is_err()
+        );
+        assert!(path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn approved_new_folders_are_journaled_and_only_explicitly_undone_when_empty() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        let path = worker.config.inbox.path.join("scan.pdf");
+        fs::write(&path, pdf_bytes('A'))?;
+        discover(&mut worker)?;
+        let mut document = worker.store.documents()?.remove(0);
+        document.status = "ready_to_file".into();
+        worker.store.save(&document)?;
+        let directory = worker.directories[0].clone();
+        let destination = Destination {
+            directory_id: directory.id,
+            path: directory.path.to_string_lossy().into(),
+            reason: "Explicit fixture choice".into(),
+            new_components: vec!["New".into(), "Nested".into()],
+        };
+        assert!(
+            worker
+                .command(Command::File {
+                    id: document.id.clone(),
+                    destination: destination.clone(),
+                    approve_new: false
+                })
+                .is_err()
+        );
+        assert!(!directory.path.join("New").exists());
+        worker.command(Command::File {
+            id: document.id.clone(),
+            destination,
+            approve_new: true,
+        })?;
+        let operations = worker.store.operations()?;
+        let folders: Vec<_> = operations
+            .iter()
+            .filter(|operation| operation.kind == "mkdir")
+            .collect();
+        assert_eq!(
+            folders.len(),
+            2,
+            "Existing archive roots must never be journaled as app-created"
+        );
+        let movement = operations
+            .iter()
+            .find(|operation| operation.kind == "move")
+            .unwrap();
+        assert!(
+            worker
+                .command(Command::Undo(folders[1].id.clone()))
+                .is_err(),
+            "Never delete a nonempty directory"
+        );
+        assert!(
+            filing::undo_to(
+                &worker.store,
+                &folders[1].id,
+                &worker.config.inbox.path.join("irrelevant.pdf")
+            )
+            .is_err()
+        );
+        worker.command(Command::Undo(movement.id.clone()))?;
+        assert!(
+            directory.path.join("New/Nested").is_dir(),
+            "Move undo never implicitly deletes folders"
+        );
+        worker.command(Command::Undo(folders[1].id.clone()))?;
+        worker.command(Command::Undo(folders[0].id.clone()))?;
+        assert!(directory.path.is_dir());
+        assert!(!directory.path.join("New").exists());
+        assert!(path.exists());
         Ok(())
     }
 }

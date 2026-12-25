@@ -40,6 +40,9 @@ database while the application is running.
 - Existing and newly arriving PDFs are processed after writes settle.
 - OCR runs on every page, including PDFs with an existing text layer.
 - Optional LLM correction can change digits and amounts; compare with the visible scan.
+  When enabled and supported by the correction model, rendered page images are also
+  supplied locally as evidence. Text-only models are never described as visually
+  verifying a scan.
 - ScanPilot renames a successfully analyzed PDF **in the inbox**.
 - Select a filename independently of the destination. Review the full destination
   path and explicitly confirm filing. No automatic archive moves or duplicate deletion.
@@ -60,7 +63,7 @@ Important keys:
 | `inbox` | absolute `path`, `process_existing`, `recursive`, `settle_seconds` |
 | `archive` | `roots`, `excluded_paths`, `candidate_limit`, `refresh_seconds`, `allow_new_directory_suggestions`, `hash_scan_enabled` |
 | `ollama` | `base_url`, `analysis_model`, optional `correction_model`, `timeout_seconds`, `context_tokens`, `temperature`, `retries`, `executable`, `model_directory` |
-| `ocr` | `dpi`, `languages`, `llm_correction`, `replace_pdf_text_layer`, `max_pages`, `max_pdf_mb`, `process_timeout_seconds`, `page_batch_size` |
+| `ocr` | `dpi`, `languages`, `llm_correction`, `use_vision_when_available`, `replace_pdf_text_layer`, `max_pages`, `max_pdf_mb`, `process_timeout_seconds`, `page_batch_size` |
 | `naming` | `template`, `date_format`, `max_filename_chars`, `alternative_count` |
 | `notifications` | `enabled`, `on_rename`, `on_error`, `on_duplicate` |
 | `advanced` | `reconcile_seconds`, `max_retries`, `log_level`, `log_retention_days` |
@@ -81,10 +84,22 @@ overwriting edited prompts. Test changed prompts before enabling live processing
 ```
 
 Runs OCR/correction/metadata/naming with the portable configuration and writes
-`test-result.json` beside the executable. Does not start the inbox watcher, rename,
+`test-result.json` beside the executable, including archive directory suggestions.
+Does not start the inbox watcher, rename,
 move, delete, rewrite or file the supplied PDF. Input bytes are verified unchanged.
 `--app-dir <absolute directory>` selects an isolated configuration/state directory
 for development and smoke tests.
+
+Development smoke tests (synthetic files only):
+
+```powershell
+.\scripts\smoke-windows.ps1
+.\scripts\smoke-ollama.ps1 -Model 'your-installed-local-model'
+```
+
+`--test-notification` performs a genuine WinRT notification delivery/history check
+and removes its synthetic notification. It registers the portable app's per-user
+identity and `scanpilot://` protocol; no administrator rights are needed.
 
 ## Safety and limitations
 
@@ -98,8 +113,10 @@ restricted to safely supported scan-only PDFs; signed and feature-rich documents
 are rejected rather than destructively flattened. Rename/move undo does not undo
 OCR replacement. LLM transcription is not a guarantee of accuracy.
 
-Embedding retrieval is not enabled in this build. Setting `use_embeddings = true`
-is rejected explicitly; bounded local lexical retrieval is used instead.
+Directory-path embeddings are optional and off by default. To enable them, select
+an installed Ollama embedding model and set `archive.use_embeddings = true`.
+Vectors are cached locally in `embeddings.db` and invalidated when directory paths,
+the model or server change. Without embeddings, bounded lexical retrieval is used.
 
 See [IMPLEMENTATION.md](IMPLEMENTATION.md) for the actual verification record and
 remaining acceptance gaps, [ARCHITECTURE.md](ARCHITECTURE.md) for trust boundaries,

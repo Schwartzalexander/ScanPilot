@@ -125,6 +125,21 @@ pub fn move_document(
     destination: &Path,
     kind: &str,
 ) -> Result<()> {
+    transfer_document(store, doc, destination, kind)
+}
+
+/// Explicit copy import uses the same durable, verified no-clobber transaction
+/// but intentionally retains the user-selected external source.
+pub fn copy_document(store: &Store, doc: &mut Document, destination: &Path) -> Result<()> {
+    transfer_document(store, doc, destination, "copy_import")
+}
+
+fn transfer_document(
+    store: &Store,
+    doc: &mut Document,
+    destination: &Path,
+    kind: &str,
+) -> Result<()> {
     canonical_directory(
         Path::new(&doc.path)
             .parent()
@@ -207,7 +222,7 @@ fn finish(store: &Store, operation: &mut Operation, doc: &mut Document) -> Resul
         hash_file(destination)? == operation.hash,
         "Finalized destination changed; source retained"
     );
-    if source.exists() {
+    if source.exists() && operation.kind != "copy_import" {
         ensure!(
             !crate::index::is_reparse(source) && hash_file(source)? == operation.hash,
             "Source changed; manual recovery required"
@@ -216,15 +231,18 @@ fn finish(store: &Store, operation: &mut Operation, doc: &mut Document) -> Resul
             .context("Destination verified but source removal failed; retry recovery")?;
     }
     doc.path = operation.destination.clone();
-    doc.status = if operation.kind == "move" {
-        "filed".into()
-    } else {
-        "ready_to_file".into()
-    };
+    doc.status = match operation.kind.as_str() {
+        "move" => "filed",
+        "import" | "copy_import" => "queued",
+        _ => "ready_to_file",
+    }
+    .into();
     doc.error = None;
     doc.modified_at = chrono::Utc::now().timestamp();
     store.save(doc)?;
-    store.remove_hash(source)?;
+    if operation.kind != "copy_import" {
+        store.remove_hash(source)?;
+    }
     store.index_hash(destination, &operation.hash)?;
     stage(store, operation, "completed")?;
     clean_temporary(operation)?;
@@ -310,6 +328,9 @@ pub fn recover(store: &Store) -> Result<()> {
 pub fn recover_with_warnings(store: &Store) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
     for mut operation in store.operations()? {
+        if operation.kind == "mkdir" {
+            continue;
+        }
         if operation.status == "completed" {
             if let Err(error) = clean_temporary(&operation) {
                 warnings.push(error.to_string());
@@ -355,8 +376,51 @@ pub fn undo(store: &Store, operation_id: &str) -> Result<()> {
         .into_iter()
         .find(|operation| operation.id == operation_id)
         .context("Unknown operation")?;
+    if operation.kind == "mkdir" {
+        ensure!(
+            operation.status == "completed",
+            "Directory creation cannot be undone again"
+        );
+        let directory = canonical_directory(Path::new(&operation.destination))?;
+        // remove_dir is deliberately non-recursive and atomically refuses a
+        // nonempty directory. Only an explicit history Undo invokes this branch.
+        fs::remove_dir(&directory).context("Only an empty app-created directory can be removed")?;
+        return stage(store, &mut operation, "undone");
+    }
+    undo_to(store, operation_id, Path::new(&operation.source))
+}
+
+/// Explicit user-selected recovery paths still require an existing safe parent
+/// and valid PDF filename, and are finalized without overwriting anything.
+pub fn undo_to(store: &Store, operation_id: &str, recovery: &Path) -> Result<()> {
+    let name = recovery
+        .file_name()
+        .context("Recovery path requires a filename")?
+        .to_str()
+        .context("Recovery filename is not valid Unicode")?;
+    let validated = crate::naming::validate_manual(name, 255)?;
     ensure!(
-        operation.status == "completed" && operation.kind != "undo",
+        name.eq_ignore_ascii_case(&validated),
+        "Recovery path must have a PDF extension"
+    );
+    let stem = name.split('.').next().unwrap_or_default().to_uppercase();
+    ensure!(
+        !matches!(stem.as_str(), "CONIN$" | "CONOUT$"),
+        "Reserved recovery filename"
+    );
+    canonical_directory(
+        recovery
+            .parent()
+            .context("Recovery path requires an existing parent directory")?,
+    )?;
+    let mut operation = store
+        .operations()?
+        .into_iter()
+        .find(|operation| operation.id == operation_id)
+        .context("Unknown operation")?;
+    ensure!(
+        operation.status == "completed"
+            && !["undo", "copy_import", "mkdir"].contains(&operation.kind.as_str()),
         "Operation cannot be undone"
     );
     let mut document = store
@@ -368,7 +432,15 @@ pub fn undo(store: &Store, operation_id: &str) -> Result<()> {
         document.path == operation.destination && document.current_hash == operation.hash,
         "Document changed since this operation"
     );
-    move_document(store, &mut document, Path::new(&operation.source), "undo")?;
+    ensure!(
+        !recovery
+            .canonicalize()
+            .is_ok_and(|target| Path::new(&document.path)
+                .canonicalize()
+                .is_ok_and(|current| current == target)),
+        "Recovery path must differ from the current document path"
+    );
+    move_document(store, &mut document, recovery, "undo")?;
     stage(store, &mut operation, "undone")
 }
 
@@ -527,6 +599,36 @@ mod tests {
         let path = directory.path().join("bad.pdf");
         fs::write(&path, b"%PDF-1.7\nnot a real PDF")?;
         assert!(validate_pdf(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn undo_can_use_explicit_alternate_path_without_overwrite() -> Result<()> {
+        let (directory, store, mut document) = fixture()?;
+        let destination = directory.path().join("filed.pdf");
+        move_document(&store, &mut document, &destination, "move")?;
+        let operation = store.operations()?.remove(0);
+        fs::write(directory.path().join("source.pdf"), b"unrelated")?;
+        assert!(undo(&store, &operation.id).is_err());
+        assert!(undo_to(&store, &operation.id, &directory.path().join("bad.txt")).is_err());
+        assert!(
+            undo_to(
+                &store,
+                &operation.id,
+                &directory.path().join("missing/recovered.pdf")
+            )
+            .is_err()
+        );
+        let recovery = directory.path().join("Recovered Überweisung.pdf");
+        undo_to(&store, &operation.id, &recovery)?;
+        assert!(recovery.is_file());
+        assert!(!destination.exists());
+        assert_eq!(fs::read(directory.path().join("source.pdf"))?, b"unrelated");
+        assert_eq!(
+            store.documents()?[0].path,
+            recovery.canonicalize()?.to_string_lossy()
+        );
+        assert_eq!(store.operations()?[0].status, "undone");
         Ok(())
     }
 }

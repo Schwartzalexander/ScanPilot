@@ -41,6 +41,7 @@ mode = "always"
 dpi = 300
 languages = ["deu", "eng"]
 llm_correction = true
+use_vision_when_available = true
 replace_pdf_text_layer = false
 max_pages = 500
 max_pdf_mb = 250

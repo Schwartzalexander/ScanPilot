@@ -67,13 +67,26 @@ impl Document {
     pub fn new(path: &std::path::Path, hash: String) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
-            original_name: path.file_name().unwrap_or_default().to_string_lossy().into(),
+            original_name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into(),
             path: path.to_string_lossy().into(),
-            original_hash: hash.clone(), current_hash: hash,
+            original_hash: hash.clone(),
+            current_hash: hash,
             fallback_date: chrono::Local::now().format("%Y-%m-%d").to_string(),
-            status: "queued".into(), error: None, pages: vec![], corrected_pages: vec![],
-            metadata: None, names: vec![], destinations: vec![], duplicate_paths: vec![],
-            attempts: 0, retry_after: 0, modified_at: chrono::Utc::now().timestamp(),
+            status: "queued".into(),
+            error: None,
+            pages: vec![],
+            corrected_pages: vec![],
+            metadata: None,
+            names: vec![],
+            destinations: vec![],
+            duplicate_paths: vec![],
+            attempts: 0,
+            retry_after: 0,
+            modified_at: chrono::Utc::now().timestamp(),
         }
     }
 }
