@@ -7,7 +7,8 @@ document names. Archive filing always requires your approval.
 ## Build and deployment
 
 Prerequisites for building: Windows 10/11 x64, stable Rust MSVC, Visual Studio C++
-build tools, PowerShell and internet access to obtain the redistributable runtime.
+build tools, PowerShell, 7-Zip for runtime preparation, and internet access to obtain
+the redistributable runtime.
 The deployed application requires no administrator rights, installer or system
 Python installation. Ollama must be installed locally or available on a trusted LAN.
 
@@ -128,12 +129,15 @@ Development smoke tests (synthetic files only):
 
 ```powershell
 .\scripts\smoke-windows.ps1
+.\scripts\smoke-document-windows.ps1
 .\scripts\smoke-ollama.ps1 -Model 'your-installed-local-model'
 ```
 
 `--test-notification` performs a genuine WinRT notification delivery/history check
 and removes its synthetic notification. It registers the portable app's per-user
 identity and `scanpilot://` protocol; no administrator rights are needed.
+`scripts/verify-package.ps1` verifies the deployed executable, runtime and clean
+ZIP contents after packaging.
 
 ## Safety and limitations
 

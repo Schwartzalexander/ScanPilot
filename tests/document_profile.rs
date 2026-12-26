@@ -248,3 +248,62 @@ fn actual_local_document_questions_work_without_pdf() -> Result<()> {
     assert!(!std::path::Path::new(&document.path).exists());
     Ok(())
 }
+
+#[test]
+fn failed_status_write_still_releases_chat_loading_state_and_retains_question() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut document = Document::new(&root.path().join("missing.pdf"), "synthetic".into());
+    document.metadata = Some(Metadata {
+        description: "Synthetic".into(),
+        summary: "Saved test context".into(),
+        ..Default::default()
+    });
+    let db = root.path().join("state.db");
+    Store::open(&db)?.save(&document)?;
+    {
+        let connection = rusqlite::Connection::open(&db)?;
+        connection.execute_batch(
+            "CREATE TRIGGER reject_assistant BEFORE INSERT ON chat_messages
+            WHEN NEW.role='assistant' BEGIN SELECT RAISE(FAIL,'synthetic write failure'); END;",
+        )?;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    drop(listener);
+    let mut config = Config::default();
+    config.ollama.base_url = format!("http://{address}");
+    config.ollama.analysis_model = "offline-test".into();
+    config.ollama.retries = 0;
+    config.ollama.timeout_seconds = 1;
+    let handle = engine::spawn(root.path().to_path_buf(), config)?;
+    handle.sender.send(Command::AskQuestion {
+        id: document.id.clone(),
+        question: "What is stated?".into(),
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Event::ChatUpdated {
+            id,
+            messages,
+            busy,
+            error,
+        } = handle
+            .receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
+            && id == document.id
+            && !busy
+        {
+            assert!(
+                error
+                    .context("Expected visible storage/model error")?
+                    .contains("could not be saved")
+            );
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].role, "user");
+            break;
+        }
+    }
+    stop(handle)?;
+    assert_eq!(Store::open(&db)?.chat_messages(&document.id)?.len(), 1);
+    Ok(())
+}

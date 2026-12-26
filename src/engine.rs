@@ -965,9 +965,17 @@ impl Worker {
     }
 
     fn chat_update(&self, id: &str, busy: bool, error: Option<String>) -> Result<()> {
+        let (messages, busy, error) = match self.store.chat_messages(id) {
+            Ok(messages) => (messages, busy, error),
+            Err(read_error) => (
+                vec![],
+                false,
+                Some(format!("Cannot load saved chat: {read_error:#}")),
+            ),
+        };
         let _ = self.events.send(Event::ChatUpdated {
             id: id.into(),
-            messages: self.store.chat_messages(id)?,
+            messages,
             busy,
             error,
         });
@@ -1031,13 +1039,15 @@ impl Worker {
             })?;
             Ok(())
         })();
-        let error = result.err().map(|error| format!("{error:#}"));
-        if user_saved && error.is_some() {
-            self.store.append_chat_message(&ChatMessage {
+        let mut error = result.err().map(|error| format!("{error:#}"));
+        if user_saved && error.is_some()
+            && let Err(write_error) = self.store.append_chat_message(&ChatMessage {
                 id:uuid::Uuid::new_v4().to_string(),document_id:id.into(),role:"assistant".into(),
                 content:"[ScanPilot status] The local model request failed or was cancelled. No answer was produced. You can ask again after resolving the displayed error.".into(),
                 created_at:chrono::Utc::now().to_rfc3339(),
-            })?;
+            }) {
+                error = Some(format!("{} The request status could not be saved: {write_error:#}",
+                    error.as_deref().unwrap_or("Chat request failed.")));
         }
         self.chat_update(id, false, error)
     }

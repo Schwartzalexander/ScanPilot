@@ -96,7 +96,9 @@ struct ChatWindow {
 
 impl ChatWindow {
     fn updated(&mut self, messages: Vec<ChatMessage>, busy: bool, error: Option<String>) {
-        self.messages = messages;
+        if error.is_none() || !messages.is_empty() || self.messages.is_empty() {
+            self.messages = messages;
+        }
         self.busy = busy;
         if !busy {
             if error.is_none() && self.submitted.as_ref() == Some(&self.input) {
@@ -2233,6 +2235,13 @@ mod tests {
         state.updated(messages, false, Some("Offline".into()));
         assert_eq!(state.input, question);
         assert_eq!(state.messages[0].content, question);
+        state.updated(
+            vec![],
+            false,
+            Some("Database temporarily unreadable".into()),
+        );
+        assert_eq!(state.messages[0].content, question);
+        assert!(!state.busy);
         assert!(windows["second"].lock().unwrap().messages.is_empty());
         state.submitted = Some(question);
         let messages = state.messages.clone();

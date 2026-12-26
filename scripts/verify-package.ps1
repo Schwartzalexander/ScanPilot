@@ -29,27 +29,35 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zipPath = Join-Path (Split-Path $DestinationDirectory -Parent) 'ScanPilot-portable.zip'
 $zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
 try {
+    # Windows PowerShell's .NET Framework ZIP writer uses legacy backslashes;
+    # newer .NET writers use standard forward slashes. Verify either spelling.
+    $entries = @{}
+    foreach ($entry in $zip.Entries) {
+        $name = $entry.FullName.Replace('\','/')
+        if ($entries.ContainsKey($name)) { throw "Duplicate ZIP path: $name" }
+        $entries[$name] = $entry
+    }
     foreach ($required in @(
         'ScanPilot.exe','config.toml','prompts/chat.txt','resources/pdf_worker.py',
         'source/Cargo.toml','source/Cargo.lock','source/src/values.rs','source/src/store.rs',
         'source/.cargo/config.toml','source/prompts/chat.txt'
     )) {
-        if (-not $zip.GetEntry($required)) { throw "ZIP component missing: $required" }
+        if (-not $entries.ContainsKey($required)) { throw "ZIP component missing: $required" }
     }
-    $forbidden = @($zip.Entries | Where-Object {
-        $_.FullName -match '^(state\.db|embeddings\.db|logs/|temp/|work/|window\.ron|notification-test\.txt)'
+    $forbidden = @($entries.Keys | Where-Object {
+        $_ -match '^(state\.db|embeddings\.db|logs/|temp/|work/|window\.ron|notification-test\.txt)'
     })
     if ($forbidden.Count -gt 0) { throw 'Portable ZIP contains private application state.' }
-    if (-not @($zip.Entries | Where-Object { $_.FullName -match '^source/vendor/.+/\.cargo-checksum\.json$' }).Count) {
+    if (-not @($entries.Keys | Where-Object { $_ -match '^source/vendor/.+/\.cargo-checksum\.json$' }).Count) {
         throw 'Vendored Cargo checksum metadata is missing.'
     }
-    $stream = $zip.GetEntry('ScanPilot.exe').Open()
+    $stream = $entries['ScanPilot.exe'].Open()
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         $zipHash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','')
         if ($zipHash -ne $sourceHash) { throw 'ZIP executable differs from the release build.' }
     } finally { $stream.Dispose(); $sha.Dispose() }
-    $reader = [IO.StreamReader]::new($zip.GetEntry('config.toml').Open())
+    $reader = [IO.StreamReader]::new($entries['config.toml'].Open())
     try { $template = $reader.ReadToEnd() } finally { $reader.Dispose() }
     if ($template -notmatch 'analysis_model = ""' -or $template -notmatch 'roots = \[\]' -or
         $template -notmatch 'setup_complete = false') {

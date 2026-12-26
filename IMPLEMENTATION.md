@@ -6,7 +6,7 @@
 - [x] M1: Configuration, persistent state, naming, filesystem safety and tests.
 - [x] M2: PDF/OCR, local Ollama, watcher/scheduler, classification.
 - [x] M3: Desktop UI, preview, tray, notifications, history and test mode.
-- [ ] M4: Windows dependency bundle, release build, isolated smoke tests and deployment.
+- [x] M4: Windows dependency bundle, release build, isolated smoke tests and deployment.
 
 ## Working agreements
 - Product name: ScanPilot. Code/documentation and original UI are English; new
@@ -70,9 +70,9 @@
 ## Remaining delivery work
 - [x] Final real OCR + vision + Ollama metadata/naming/directory ranking smoke.
 - [x] Final format/Clippy/test/release verification after integration freeze.
-- [ ] Deploy complete runtime and rebuilt executable; verify configuration preserved.
-- [ ] Produce portable ZIP without personal config/database/OCR/logs.
-- [ ] Commit/push final tested milestones.
+- [x] Deploy complete runtime and rebuilt executable; verify configuration preserved.
+- [x] Produce portable ZIP without personal config/database/OCR/logs.
+- [x] Commit/push tested implementation milestones.
 
 Detailed requirement mapping and conservative limitations: `ACCEPTANCE.md`.
 
@@ -84,15 +84,15 @@ Detailed requirement mapping and conservative limitations: `ACCEPTANCE.md`.
 - [x] Local extraction and persistence of URLs, emails, addresses, text codes and phones.
 - [x] Backfill existing saved profiles without requiring the original PDF.
 - [x] Finish native summary/chat window and real-model checks.
-- [ ] Rebuild/deploy updated binary and clean portable ZIP; preserve user config/state.
-- [ ] Commit/push the tested extension and final delivery record.
+- [x] Rebuild/deploy updated binary and clean portable ZIP; preserve user config/state.
+- [x] Commit/push the tested extension.
 
 The three new context menu names intentionally use the exact German wording
 requested by the user; earlier UI remains English. Chat/summary/OCR data remain in
 the portable SQLite profile and are not deleted when the source PDF disappears.
 
 ### Extension verification
-- Final default suite: **94 passed**, 5 opt-in environment-dependent tests skipped.
+- Final default suite: **95 passed**, 5 opt-in environment-dependent tests skipped.
 - `cargo fmt --check`, strict Clippy and Windows release build passed.
 - Schema-1 migration preserves legacy document JSON and creates schema-2 chat tables.
 - Full mocked engine integration verifies archived summary/values/chat with no PDF,
@@ -107,6 +107,28 @@ the portable SQLite profile and are not deleted when the source PDF disappears.
   executable: `scanpilot-document-windows-572b8598c2724764bd03d156dff18efd`.
 - `scripts/verify-package.ps1` checks matching deployed/ZIP executable hashes,
   complete runtime, preserved configuration and absence of private ZIP state.
+
+## Final delivery
+- Application version **0.2.0**, deployed to
+  `D:\Cloud\OneDrive\Temp\Tools\ScanPilot\ScanPilot.exe`.
+- `config.toml`, complete OCR runtime, logo, editable prompts, documentation and
+  `build-and-copy.ps1` are beside the executable. Existing configuration SHA-256
+  was preserved by the upgrade.
+- ZIP: `D:\Cloud\OneDrive\Temp\Tools\ScanPilot-portable.zip`; contains generic
+  first-run configuration and corresponding source, never personal profile data.
+- EXE SHA-256:
+  `8E7B41432B60E2B1233EF5730DEE8B64024174FE9D7645898D6F43650609A65B`.
+- Package verification passed: deployed/ZIP executable hashes match, runtime
+  complete, user configuration unchanged, no private state in ZIP.
+- Native summary/chat smoke also passed against the **deployed executable**:
+  `scanpilot-document-windows-f4a0661d2c44485bbe0a907330b7c78a`.
+- Final opt-in checks passed again: actual fresh OCR, authoritative searchable
+  text replacement with visual comparison, C:-to-D: move/undo, local-model Q&A.
+- Write-failure regression confirms a failed chat-status save releases loading
+  state and retains the committed question; cached UI history is not discarded.
+- Canonical repository: `https://github.com/Schwartzalexander/ScanPilot`.
+- Remaining manual/platform validation items and deliberate PDF restrictions are
+  documented in `ACCEPTANCE.md`; no requested feature is left as a placeholder.
 
 ## Integration freeze verification
 - 68 default automated tests passed; 4 environment-dependent tests are opt-in.
