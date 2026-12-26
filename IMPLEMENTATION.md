@@ -12,12 +12,25 @@
 - [x] Regression suite: 111 passed, 5 environment-dependent tests skipped.
 - [x] Final release/model smoke: actual Qwen corrected all 80 lines of a dense synthetic scan.
 - [x] Native Windows window/resize/single-instance smoke passed for 0.2.1.
-- [ ] Deploy after the running app exits safely, preserve configuration/database, verify ZIP.
-- [ ] Commit/push the fix and final delivery record.
+- [x] Deploy after the running app exits safely, preserve configuration/database, verify ZIP.
+- [x] Commit/push the tested fix (`65e6b6e`).
 
 No tests read or modify the user's actual PDFs. A running deployed ScanPilot was
 detected; replacement must not force-kill it or discard pending work.
 The user explicitly confirmed exiting the old application for the update.
+
+### 0.2.1 delivery verification
+- Installed `ScanPilot.exe` product version **0.2.1** in the requested portable directory.
+- Release/deployed/ZIP executable hashes match:
+  `F2448FDB266F7CD5898DE93A61B19CFEDC7FD878255633C061A229B5ECDFBBA0`.
+- Both existing profile files (`config.toml` and `state.db`) retained their exact
+  pre-update SHA-256 hashes. No user PDFs were inspected or modified for testing.
+- ZIP/runtime/private-state verification passed.
+- Legacy correction failures are requeued when the user next starts ScanPilot;
+  the application was deliberately left closed after replacement.
+- Genuine encrypted/corrupt-file, model availability and filesystem errors remain
+  actionable errors; this update removes the correction-response blocker rather
+  than pretending every possible malformed input is readable.
 
 ## Milestones
 - [x] Inspect specification, repository and reference deployment script.
