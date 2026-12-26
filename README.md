@@ -49,6 +49,39 @@ database while the application is running.
 - History records renames/moves and supports hash-checked undo across restarts.
 - Drop PDFs onto the window and explicitly choose move or copy into the inbox.
 
+## Saved summaries, document questions and copyable values
+
+Right-click a document in the inbox **or History**:
+
+- **Zusammenfassung anzeigen** opens a separate native window with the summary
+  saved during initial analysis. Text is selectable and can be copied.
+- **Fragen stellen** opens a separate document chat window. Questions and answers
+  are saved per document. The configured local Ollama receives stored corrected
+  OCR (or fresh OCR), summary and bounded conversation context. Long documents use
+  relevant excerpts; the answer explicitly discloses partial context.
+- **Werte kopieren** lists recognized URLs, email addresses, postal addresses,
+  text codes/identifiers and phone numbers. One click copies the exact value;
+  multiline addresses retain their line breaks.
+
+History also lists saved document profiles that have no file operation. These
+features remain available after filing, application restart, or loss/deletion of
+the PDF, provided the document was analyzed while it was available. No PDF is
+opened to display a saved summary, load chat or answer a question from saved text.
+Documents that were only hash-indexed have no OCR context until actually analyzed.
+
+Profiles, OCR text, summaries, extracted values and conversations live in
+**`state.db` beside `ScanPilot.exe`**. Database schema 1 is migrated transactionally
+to schema 2; configuration schema remains 1. Existing cached OCR is backfilled
+locally without requiring its original PDF. No information is automatically
+purged merely because a file disappears. Back up the portable profile with the
+app closed; older ScanPilot versions cannot open the upgraded database.
+
+Values are extracted from recognized text, not QR/barcode images. Detection is
+conservative (postal addresses primarily German-style), and capped at 1,000 values
+per document. OCR/LLM mistakes can affect copied numbers; check authoritative
+evidence before using a value. Clipboard handling is standard Windows clipboard
+behavior, not a separate clipboard-history database.
+
 ## Portable configuration
 
 All paths resolve from the executable directory, not the current working directory.
@@ -75,7 +108,8 @@ No model date means the persisted local date at initial discovery is used, not a
 date from the scanner filename.
 
 Editable prompts live in `prompts/`. Missing defaults are installed without
-overwriting edited prompts. Test changed prompts before enabling live processing.
+overwriting edited prompts. `chat.txt` controls document questions. Test changed
+prompts before enabling live processing.
 
 ## Non-destructive command-line test
 

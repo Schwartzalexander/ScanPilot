@@ -42,6 +42,23 @@ pub struct OcrPage {
     pub lines: Vec<OcrLine>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentValue {
+    pub kind: String,
+    pub label: String,
+    pub value: String,
+    pub page: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: String,
+    pub document_id: String,
+    pub role: String,
+    pub content: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Document {
     pub id: String,
@@ -55,6 +72,10 @@ pub struct Document {
     pub pages: Vec<OcrPage>,
     pub corrected_pages: Vec<OcrPage>,
     pub metadata: Option<Metadata>,
+    #[serde(default)]
+    pub values: Vec<DocumentValue>,
+    #[serde(default)]
+    pub values_version: u32,
     pub names: Vec<String>,
     pub destinations: Vec<Destination>,
     pub duplicate_paths: Vec<String>,
@@ -81,6 +102,8 @@ impl Document {
             pages: vec![],
             corrected_pages: vec![],
             metadata: None,
+            values: vec![],
+            values_version: 0,
             names: vec![],
             destinations: vec![],
             duplicate_paths: vec![],

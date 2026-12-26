@@ -2,7 +2,7 @@ use crate::{
     config::Config,
     filing, index,
     llm::{LlmBackend, Ollama},
-    model::{Destination, Document, Operation},
+    model::{ChatMessage, Destination, Document, Operation},
     naming,
     pdf::{PdfBackend, PortablePdf},
     store::Store,
@@ -53,6 +53,11 @@ pub enum Command {
         config: Config,
     },
     DiscoverModels,
+    LoadChat(String),
+    AskQuestion {
+        id: String,
+        question: String,
+    },
     HashScan,
     Import {
         paths: Vec<PathBuf>,
@@ -80,6 +85,12 @@ pub enum Event {
     Error(String),
     Models(Vec<String>),
     TestResult(Document),
+    ChatUpdated {
+        id: String,
+        messages: Vec<ChatMessage>,
+        busy: bool,
+        error: Option<String>,
+    },
     PreviewReady {
         path: PathBuf,
         page: usize,
@@ -141,11 +152,29 @@ pub fn spawn(app_dir: PathBuf, config: Config) -> Result<EngineHandle> {
             }
         })?;
     let exit_flag = stopped.clone();
+    let profile_database = app_dir.join("state.db");
+    let profile_events = events.clone();
     std::thread::Builder::new()
         .name("scanpilot-router".into())
         .spawn(move || {
             for command in commands {
                 match command {
+                    Command::LoadChat(id) => {
+                        // Cached conversation history does not wait behind OCR
+                        // or a model request and never requires the PDF.
+                        let result = Store::open(&profile_database)
+                            .and_then(|store| store.chat_messages(&id));
+                        let (messages, error) = match result {
+                            Ok(messages) => (messages, None),
+                            Err(error) => (vec![], Some(format!("{error:#}"))),
+                        };
+                        let _ = profile_events.send(Event::ChatUpdated {
+                            id,
+                            messages,
+                            busy: false,
+                            error,
+                        });
+                    }
                     Command::Preview { path, page, zoom } => {
                         let _ = previews.send((path, page, zoom));
                     }
@@ -271,6 +300,7 @@ impl Worker {
         Ok(())
     }
     fn run(&mut self, commands: Receiver<Command>) -> Result<()> {
+        self.backfill_profiles()?;
         // Recover using the journal, never infer success from a missing source alone.
         for warning in filing::recover_with_warnings(&self.store)? {
             self.error(format!("Filesystem recovery requires review: {warning}"));
@@ -698,6 +728,7 @@ impl Worker {
             self.check_source(doc)?;
             crate::pdf::validate_pages(&pages)?;
             doc.pages = pages;
+            populate_profile(doc);
             if !test {
                 self.store.save(doc)?;
             }
@@ -756,6 +787,7 @@ impl Worker {
                 "Corrected OCR does not cover every original page and line"
             );
             doc.corrected_pages = corrected_pages;
+            populate_profile(doc);
             if !test {
                 self.store.save(doc)?;
             }
@@ -776,6 +808,7 @@ impl Worker {
             self.check_source(doc)?;
             doc.names = naming::generate(&metadata, &doc.fallback_date, &self.config.naming)?;
             doc.metadata = Some(metadata);
+            populate_profile(doc);
             if !test {
                 self.store.save(doc)?;
             }
@@ -914,10 +947,99 @@ impl Worker {
     }
     fn find(&self, id: &str) -> Result<Document> {
         self.store
-            .documents()?
-            .into_iter()
-            .find(|d| d.id == id)
-            .context("Document no longer exists")
+            .document(id)?
+            .context("Saved document profile no longer exists")
+    }
+    fn backfill_profiles(&self) -> Result<()> {
+        for mut document in self.store.documents()? {
+            let missing_summary = document
+                .metadata
+                .as_ref()
+                .is_some_and(|m| m.summary.trim().is_empty() && !m.description.trim().is_empty());
+            if document.values_version < crate::values::VERSION || missing_summary {
+                populate_profile(&mut document);
+                self.store.save(&document)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn chat_update(&self, id: &str, busy: bool, error: Option<String>) -> Result<()> {
+        let _ = self.events.send(Event::ChatUpdated {
+            id: id.into(),
+            messages: self.store.chat_messages(id)?,
+            busy,
+            error,
+        });
+        Ok(())
+    }
+
+    fn ask_question(&self, id: &str, question: &str) -> Result<()> {
+        let mut user_saved = false;
+        let result = (|| -> Result<()> {
+            let question = question.trim();
+            ensure!(
+                !question.is_empty() && question.chars().count() <= 8000,
+                "Enter a question of 1–8000 characters"
+            );
+            let document = self.find(id)?;
+            ensure!(
+                document
+                    .pages
+                    .iter()
+                    .chain(&document.corrected_pages)
+                    .any(|p| p.lines.iter().any(|line| !line.text.trim().is_empty()))
+                    || document
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|m| !m.summary.trim().is_empty()),
+                "No saved document text or summary is available. The file was not analyzed before it disappeared."
+            );
+            self.check_cancel()?;
+            if self
+                .store
+                .chat_messages(id)?
+                .last()
+                .is_some_and(|m| m.role == "user")
+            {
+                self.store.append_chat_message(&ChatMessage {
+                    id:uuid::Uuid::new_v4().to_string(),document_id:id.into(),role:"assistant".into(),
+                    content:"[ScanPilot status] The previous request ended without a saved answer. No document conclusion was produced.".into(),
+                    created_at:chrono::Utc::now().to_rfc3339(),
+                })?;
+            }
+            self.store.append_chat_message(&ChatMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                document_id: id.into(),
+                role: "user".into(),
+                content: question.into(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            })?;
+            user_saved = true;
+            self.chat_update(id, true, None)?;
+            let client = Ollama::new(&self.config, &self.app_dir)?;
+            let _cancellation =
+                CancellationBridge::new(self.stopped.clone(), vec![client.cancellation_handle()]);
+            let answer = client.answer_question(&document, &self.store.chat_messages(id)?)?;
+            self.check_cancel()?;
+            self.store.append_chat_message(&ChatMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                document_id: id.into(),
+                role: "assistant".into(),
+                content: answer,
+                created_at: chrono::Utc::now().to_rfc3339(),
+            })?;
+            Ok(())
+        })();
+        let error = result.err().map(|error| format!("{error:#}"));
+        if user_saved && error.is_some() {
+            self.store.append_chat_message(&ChatMessage {
+                id:uuid::Uuid::new_v4().to_string(),document_id:id.into(),role:"assistant".into(),
+                content:"[ScanPilot status] The local model request failed or was cancelled. No answer was produced. You can ask again after resolving the displayed error.".into(),
+                created_at:chrono::Utc::now().to_rfc3339(),
+            })?;
+        }
+        self.chat_update(id, false, error)
     }
 
     fn test_with_config(&mut self, path: &Path, config: Config) -> Result<()> {
@@ -1002,6 +1124,8 @@ impl Worker {
                 let models = Ollama::new(&self.config, &self.app_dir)?.models()?;
                 let _ = self.events.send(Event::Models(models));
             }
+            Command::LoadChat(id) => self.chat_update(&id, false, None)?,
+            Command::AskQuestion { id, question } => self.ask_question(&id, &question)?,
             Command::Retry(id) => {
                 let mut doc = self.find(&id)?;
                 self.ensure_inbox_document(&doc)?;
@@ -1288,6 +1412,21 @@ impl Worker {
         }
         Ok(())
     }
+}
+
+fn populate_profile(document: &mut Document) {
+    if let Some(metadata) = document.metadata.as_mut()
+        && metadata.summary.trim().is_empty()
+    {
+        metadata.summary = metadata.description.clone();
+    }
+    let pages = if document.corrected_pages.is_empty() {
+        &document.pages
+    } else {
+        &document.corrected_pages
+    };
+    document.values = crate::values::extract(pages, document.metadata.as_ref());
+    document.values_version = crate::values::VERSION;
 }
 
 #[cfg(test)]

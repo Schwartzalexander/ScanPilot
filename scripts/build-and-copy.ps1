@@ -75,7 +75,7 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $DestinationDirectory 'config.toml'))) {
         Copy-Item -LiteralPath (Join-Path $ProjectDirectory 'config.default.toml') -Destination (Join-Path $DestinationDirectory 'config.toml')
     }
-    foreach ($file in @('README.md', 'ARCHITECTURE.md', 'IMPLEMENTATION.md', 'THIRD-PARTY-NOTICES.md', 'LICENSE', 'config.default.toml')) {
+    foreach ($file in @('README.md', 'CHANGELOG.md', 'ARCHITECTURE.md', 'ACCEPTANCE.md', 'IMPLEMENTATION.md', 'THIRD-PARTY-NOTICES.md', 'LICENSE', 'config.default.toml')) {
         $source = Join-Path $ProjectDirectory $file
         if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination $DestinationDirectory -Force }
     }
@@ -99,7 +99,7 @@ try {
         # Fresh staging excludes all personal config, OCR, database and log data.
         $stage = Join-Path $ProjectDirectory ("target\package-" + [Guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $stage -Force | Out-Null
-        foreach ($item in @('ScanPilot.exe', 'resources', 'assets', 'README.md', 'ARCHITECTURE.md', 'IMPLEMENTATION.md', 'THIRD-PARTY-NOTICES.md', 'LICENSE', 'build-and-copy.ps1')) {
+        foreach ($item in @('ScanPilot.exe', 'resources', 'assets', 'README.md', 'CHANGELOG.md', 'ARCHITECTURE.md', 'ACCEPTANCE.md', 'IMPLEMENTATION.md', 'THIRD-PARTY-NOTICES.md', 'LICENSE', 'build-and-copy.ps1')) {
             $source = Join-Path $DestinationDirectory $item
             if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination $stage -Recurse -Force }
         }
@@ -107,7 +107,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $ProjectDirectory 'prompts') -Destination (Join-Path $stage 'prompts') -Recurse
         $sourceRoot = Join-Path $stage 'source'
         New-Item -ItemType Directory -Path $sourceRoot -Force | Out-Null
-        foreach ($item in @('src', 'scripts', 'assets', 'tests', 'prompts', 'config.default.toml', 'Cargo.toml', 'Cargo.lock', 'build.rs', 'README.md', 'ARCHITECTURE.md', 'IMPLEMENTATION.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md')) {
+        foreach ($item in @('src', 'scripts', 'assets', 'tests', 'prompts', 'config.default.toml', 'Cargo.toml', 'Cargo.lock', 'build.rs', 'README.md', 'CHANGELOG.md', 'ARCHITECTURE.md', 'ACCEPTANCE.md', 'IMPLEMENTATION.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md')) {
             $source = Join-Path $ProjectDirectory $item
             if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination $sourceRoot -Recurse -Force }
         }
@@ -123,7 +123,22 @@ try {
         $vendorConfig = $vendorConfig -replace 'directory = ".*"', 'directory = "vendor"'
         [IO.File]::WriteAllText((Join-Path $cargoConfig 'config.toml'),$vendorConfig,[Text.UTF8Encoding]::new($false))
         $zip = Join-Path (Split-Path $DestinationDirectory -Parent) 'ScanPilot-portable.zip'
-        Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force -CompressionLevel Optimal
+        # Vendored crate files can carry Unix-epoch timestamps, outside ZIP's
+        # 1980..2107 range. Normalize only our private staging copies.
+        Get-ChildItem -LiteralPath $stage -Recurse -Force | ForEach-Object {
+            if ($_.LastWriteTime.Year -lt 1980 -or $_.LastWriteTime.Year -gt 2107) {
+                $_.LastWriteTime = [DateTime]::new(1980,1,1,0,0,0)
+            }
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $temporaryZip = "$zip.$([Guid]::NewGuid().ToString('N')).tmp"
+        try {
+            # Unlike Compress-Archive, include hidden Cargo metadata as well.
+            [IO.Compression.ZipFile]::CreateFromDirectory($stage,$temporaryZip,[IO.Compression.CompressionLevel]::Optimal,$false)
+            Move-Item -LiteralPath $temporaryZip -Destination $zip -Force
+        } finally {
+            if (Test-Path -LiteralPath $temporaryZip) { Remove-Item -LiteralPath $temporaryZip -Force }
+        }
         Write-Host "Portable ZIP (no personal state): $zip"
     }
     Write-Host "Build verified and deployed to $DestinationDirectory. Existing configuration and state preserved."

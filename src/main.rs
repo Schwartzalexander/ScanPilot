@@ -145,7 +145,8 @@ fn run_session(args: Vec<String>, app_dir: PathBuf, config: Config) -> Result<()
             filing::hash_file(&path)? == before,
             "Test mode changed source bytes"
         );
-        let report = serde_json::json!({"pages":pages,"corrected_pages":corrected,"metadata":metadata,"names":names,"destinations":destinations,"input_unchanged":true});
+        let values = scanpilot::values::extract(&corrected, Some(&metadata));
+        let report = serde_json::json!({"pages":pages,"corrected_pages":corrected,"metadata":metadata,"names":names,"destinations":destinations,"values":values,"input_unchanged":true});
         let output = app_dir.join("test-result.json");
         std::fs::write(&output, serde_json::to_string_pretty(&report)?)?;
         println!("Test passed: {}", output.display());

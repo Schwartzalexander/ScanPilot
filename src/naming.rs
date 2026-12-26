@@ -115,11 +115,7 @@ pub fn validate_manual(value: &str, max: usize) -> Result<String> {
     {
         bail!("Filename contains invalid Windows characters or trailing whitespace");
     }
-    let stem = if value.to_lowercase().ends_with(".pdf") {
-        &value[..value.len() - 4]
-    } else {
-        value
-    };
+    let stem = without_pdf_extension(value);
     if stem.is_empty() || stem.ends_with([' ', '.']) || stem == "." || stem == ".." {
         bail!("Filename is empty or invalid");
     }
@@ -140,6 +136,12 @@ pub fn validate_manual(value: &str, max: usize) -> Result<String> {
         bail!("Filename exceeds {max} UTF-16 characters");
     }
     Ok(result)
+}
+fn without_pdf_extension(mut value: &str) -> &str {
+    while value.to_ascii_lowercase().ends_with(".pdf") {
+        value = &value[..value.len() - 4];
+    }
+    value
 }
 fn shorten(value: &str, limit: usize) -> String {
     let mut n = 0;
@@ -185,7 +187,7 @@ pub fn generate(metadata: &Metadata, fallback: &str, config: &Naming) -> Result<
         for (field, replacement) in [
             ("date", date.format(date_format).to_string()),
             ("year", date.year().to_string()),
-            ("description", desc.trim_end_matches(".pdf").to_string()),
+            ("description", without_pdf_extension(desc).to_string()),
             ("sender", metadata.sender.clone().unwrap_or_default()),
             ("subject", metadata.subject.clone().unwrap_or_default()),
             ("type", metadata.document_type.clone().unwrap_or_default()),
@@ -257,6 +259,10 @@ mod tests {
             validate_manual("Überweisung.PDF", 79).unwrap(),
             "Überweisung.pdf"
         );
+        assert_eq!(
+            validate_manual("Invoice.pdf.PDF", 79).unwrap(),
+            "Invoice.pdf"
+        );
     }
     #[test]
     fn dates_unicode_and_collisions() {
@@ -320,5 +326,16 @@ mod tests {
         page.lines[0].text = "Geburtsdatum: 17.11.2025".into();
         page.lines[1].text = "Fälligkeitsdatum: 18.11.2025".into();
         assert_eq!(explicit_document_date(&[page]), None);
+    }
+    #[test]
+    fn model_descriptions_never_add_a_second_case_insensitive_pdf_extension() {
+        let metadata = Metadata {
+            description: "Rechnung.PDF".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            generate(&metadata, "2026-12-25", &Naming::default()).unwrap()[0],
+            "2026-12-25 Rechnung.pdf"
+        );
     }
 }

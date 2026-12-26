@@ -9,7 +9,8 @@
 - [ ] M4: Windows dependency bundle, release build, isolated smoke tests and deployment.
 
 ## Working agreements
-- Product name: ScanPilot. UI, code and documentation are English.
+- Product name: ScanPilot. Code/documentation and original UI are English; new
+  document menus/windows use the user's explicitly requested German wording.
 - Never test against the user's live inbox/archive.
 - Persist user Ollama settings only in the deployed local configuration.
 - Commit and push at tested milestones.
@@ -74,6 +75,38 @@
 - [ ] Commit/push final tested milestones.
 
 Detailed requirement mapping and conservative limitations: `ACCEPTANCE.md`.
+
+## Extension milestone: persistent document knowledge (0.2)
+- [x] Add per-document context menus in inbox and history.
+- [x] Native summary window with selectable/copyable stored text.
+- [x] Native document chat window using only local Ollama and saved context.
+- [x] SQLite schema 2 migration and durable, document-scoped conversations.
+- [x] Local extraction and persistence of URLs, emails, addresses, text codes and phones.
+- [x] Backfill existing saved profiles without requiring the original PDF.
+- [x] Finish native summary/chat window and real-model checks.
+- [ ] Rebuild/deploy updated binary and clean portable ZIP; preserve user config/state.
+- [ ] Commit/push the tested extension and final delivery record.
+
+The three new context menu names intentionally use the exact German wording
+requested by the user; earlier UI remains English. Chat/summary/OCR data remain in
+the portable SQLite profile and are not deleted when the source PDF disappears.
+
+### Extension verification
+- Final default suite: **94 passed**, 5 opt-in environment-dependent tests skipped.
+- `cargo fmt --check`, strict Clippy and Windows release build passed.
+- Schema-1 migration preserves legacy document JSON and creates schema-2 chat tables.
+- Full mocked engine integration verifies archived summary/values/chat with no PDF,
+  restart persistence, exact source context and interrupted-question recovery.
+- Actual `qwen3.5:9b-32k` answered a document question from synthetic saved context
+  with an intentionally missing PDF (`actual_local_document_questions_work_without_pdf`).
+- Native Windows smoke found three separate HWNDs (root, summary, chat), inspected
+  both child screenshots, and confirmed graceful close and unchanged saved data.
+- Native fixture artifacts:
+  `C:\Users\Alex\AppData\Local\Temp\opencode\scanpilot-document-windows-12621d0b150049fd9bb67a87af82ccb7`.
+- The same native summary/chat smoke also passed against the final **release**
+  executable: `scanpilot-document-windows-572b8598c2724764bd03d156dff18efd`.
+- `scripts/verify-package.ps1` checks matching deployed/ZIP executable hashes,
+  complete runtime, preserved configuration and absence of private ZIP state.
 
 ## Integration freeze verification
 - 68 default automated tests passed; 4 environment-dependent tests are opt-in.

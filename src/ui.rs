@@ -2,7 +2,7 @@
 use crate::{
     config::Config,
     engine::{Command, EngineHandle, Event},
-    model::{Destination, Document, Operation},
+    model::{ChatMessage, Destination, Document, DocumentValue, Operation},
     platform::{TrayCommand, TrayHandle},
 };
 use anyhow::Result;
@@ -10,12 +10,18 @@ use eframe::egui;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
     time::Duration,
 };
 
 pub fn run(app_dir: PathBuf, config: Config, engine: EngineHandle) -> Result<()> {
-    let screenshot_output = screenshot_argument(&std::env::args().collect::<Vec<_>>())?;
+    let args = std::env::args().collect::<Vec<_>>();
+    let screenshot_output = screenshot_argument(&args)?;
+    let startup_windows = StartupWindows::from_args(&args)?;
     let icon = image::load_from_memory(include_bytes!("../assets/scanpilot.png"))?.into_rgba8();
     let icon = egui::IconData {
         width: icon.width(),
@@ -41,6 +47,7 @@ pub fn run(app_dir: PathBuf, config: Config, engine: EngineHandle) -> Result<()>
                 config,
                 engine,
                 screenshot_output,
+                startup_windows,
             )))
         }),
     )
@@ -68,6 +75,108 @@ enum View {
     Inbox,
     History,
     Test,
+}
+
+struct SummaryWindow {
+    open: bool,
+    title: String,
+    text: String,
+}
+
+#[derive(Default)]
+struct ChatWindow {
+    open: bool,
+    title: String,
+    messages: Vec<ChatMessage>,
+    input: String,
+    submitted: Option<String>,
+    busy: bool,
+    error: Option<String>,
+}
+
+impl ChatWindow {
+    fn updated(&mut self, messages: Vec<ChatMessage>, busy: bool, error: Option<String>) {
+        self.messages = messages;
+        self.busy = busy;
+        if !busy {
+            if error.is_none() && self.submitted.as_ref() == Some(&self.input) {
+                self.input.clear();
+            }
+            self.submitted = None;
+        }
+        self.error = error;
+    }
+}
+
+fn document_window_id(kind: &str, id: &str) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(("document", kind, id))
+}
+
+fn document_window_title(doc: &Document) -> String {
+    let current = Path::new(&doc.path)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    if current == doc.original_name {
+        doc.original_name.clone()
+    } else {
+        format!("{} · {current}", doc.original_name)
+    }
+}
+
+fn stored_summary(doc: &Document) -> String {
+    doc.metadata
+        .as_ref()
+        .map(|metadata| metadata.summary.as_str())
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or("Keine gespeicherte Zusammenfassung vorhanden.")
+        .to_owned()
+}
+
+fn value_copy_entry(value: &DocumentValue) -> (String, &str) {
+    let label = if value.label.is_empty() {
+        &value.kind
+    } else {
+        &value.label
+    };
+    let page = value
+        .page
+        .map(|page| format!(" · Seite {page}"))
+        .unwrap_or_default();
+    (
+        format!("{label}{page}\n{}", value.value),
+        value.value.as_str(),
+    )
+}
+
+/// Explicit opt-in launch requests, consumed once the first saved snapshot arrives.
+#[derive(Default)]
+struct StartupWindows {
+    summary: Option<String>,
+    chat: Option<String>,
+}
+
+impl StartupWindows {
+    fn from_args(args: &[String]) -> Result<Self> {
+        let document_id = |flag: &str| -> Result<Option<String>> {
+            let Some(index) = args.iter().position(|arg| arg == flag) else {
+                return Ok(None);
+            };
+            let id = args
+                .get(index + 1)
+                .filter(|id| !id.trim().is_empty() && !id.starts_with("--"))
+                .ok_or_else(|| anyhow::anyhow!("{flag} requires a saved document ID"))?;
+            Ok(Some(id.clone()))
+        };
+        Ok(Self {
+            summary: document_id("--open-summary")?,
+            chat: document_id("--open-chat")?,
+        })
+    }
+
+    fn requested(&self) -> bool {
+        self.summary.is_some() || self.chat.is_some()
+    }
 }
 
 struct App {
@@ -122,6 +231,10 @@ struct App {
     screenshot_output: Option<PathBuf>,
     screenshot_frames: usize,
     screenshot_requested: bool,
+    summary_windows: HashMap<String, Arc<Mutex<SummaryWindow>>>,
+    chat_windows: HashMap<String, Arc<Mutex<ChatWindow>>>,
+    windows_stopping: Arc<AtomicBool>,
+    startup_windows: StartupWindows,
 }
 
 impl App {
@@ -131,8 +244,10 @@ impl App {
         config: Config,
         engine: EngineHandle,
         screenshot_output: Option<PathBuf>,
+        startup_windows: StartupWindows,
     ) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        cc.egui_ctx.set_embed_viewports(false);
         let (tx, tray_events) = mpsc::channel();
         let mut errors = Vec::new();
         let tray = match TrayHandle::new(tx) {
@@ -195,7 +310,8 @@ impl App {
             exit_started: false,
             first_frame: true,
             activation_requested: crate::platform::activation_from_args().is_some()
-                || screenshot_output.is_some(),
+                || screenshot_output.is_some()
+                || startup_windows.requested(),
             prompt_index: 0,
             prompt_text: String::new(),
             prompt_loaded: false,
@@ -204,6 +320,10 @@ impl App {
             screenshot_output,
             screenshot_frames: 0,
             screenshot_requested: false,
+            summary_windows: HashMap::new(),
+            chat_windows: HashMap::new(),
+            windows_stopping: Arc::new(AtomicBool::new(false)),
+            startup_windows,
         }
     }
 
@@ -272,6 +392,25 @@ impl App {
                     if let Some(tray) = &self._tray {
                         tray.set_paused(paused);
                     }
+                    let requests = std::mem::take(&mut self.startup_windows);
+                    if requests.requested() {
+                        // Opening retained profiles does not select/render their PDF.
+                        self.view = View::History;
+                        for (kind, id) in [("summary", requests.summary), ("chat", requests.chat)] {
+                            let Some(id) = id else { continue };
+                            if let Some(document) =
+                                self.documents.iter().find(|doc| doc.id == id).cloned()
+                            {
+                                if kind == "summary" {
+                                    self.open_summary(ctx, &document);
+                                } else {
+                                    self.open_chat(ctx, &document);
+                                }
+                            } else {
+                                self.errors.push(format!("Saved document not found: {id}"));
+                            }
+                        }
+                    }
                 }
                 Event::Status(status) => self.status = status,
                 Event::Error(error) => {
@@ -292,6 +431,20 @@ impl App {
                     self.page = 0;
                     self.preview_key = None;
                     self.view = View::Test;
+                }
+                Event::ChatUpdated {
+                    id,
+                    messages,
+                    busy,
+                    error,
+                } => {
+                    if let Some(window) = self.chat_windows.get(&id) {
+                        window
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .updated(messages, busy, error);
+                        ctx.request_repaint_of(document_window_id("chat", &id));
+                    }
                 }
                 Event::PreviewReady { path, page, image } => {
                     if self
@@ -363,6 +516,7 @@ impl App {
     fn request_exit(&mut self) {
         if !self.exit_started {
             self.exit_started = true;
+            self.windows_stopping.store(true, Ordering::Release);
             self.status = "Stopping worker safely…".into();
             self.send(Command::Exit);
         }
@@ -501,6 +655,209 @@ impl App {
         });
     }
 
+    fn open_summary(&mut self, ctx: &egui::Context, doc: &Document) {
+        let window = self
+            .summary_windows
+            .entry(doc.id.clone())
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(SummaryWindow {
+                    open: true,
+                    title: document_window_title(doc),
+                    text: stored_summary(doc),
+                }))
+            });
+        let mut window = window.lock().unwrap_or_else(|error| error.into_inner());
+        window.open = true;
+        window.title = document_window_title(doc);
+        window.text = stored_summary(doc);
+        ctx.send_viewport_cmd_to(
+            document_window_id("summary", &doc.id),
+            egui::ViewportCommand::Focus,
+        );
+    }
+
+    fn open_chat(&mut self, ctx: &egui::Context, doc: &Document) {
+        if self.exit_started {
+            return;
+        }
+        let window = self.chat_windows.entry(doc.id.clone()).or_default().clone();
+        let mut state = window.lock().unwrap_or_else(|error| error.into_inner());
+        if !state.open {
+            state.open = true;
+            state.title = document_window_title(doc);
+            state.busy = true;
+            state.error = None;
+            if self
+                .engine
+                .sender
+                .send(Command::LoadChat(doc.id.clone()))
+                .is_err()
+            {
+                state.busy = false;
+                state.error = Some("Hintergrundprozess ist nicht mehr verfügbar.".into());
+            }
+        }
+        ctx.send_viewport_cmd_to(
+            document_window_id("chat", &doc.id),
+            egui::ViewportCommand::Focus,
+        );
+    }
+
+    fn document_menu(&mut self, ui: &mut egui::Ui, doc: &Document) {
+        if ui.button("Zusammenfassung anzeigen").clicked() {
+            self.open_summary(ui.ctx(), doc);
+            ui.close();
+        }
+        if ui
+            .add_enabled(!self.exit_started, egui::Button::new("Fragen stellen"))
+            .clicked()
+        {
+            self.open_chat(ui.ctx(), doc);
+            ui.close();
+        }
+        ui.menu_button("Werte kopieren", |ui| {
+            ui.set_max_width(460.0);
+            if doc.values.is_empty() {
+                ui.add_enabled(
+                    false,
+                    egui::Label::new("Keine gespeicherten Werte vorhanden"),
+                );
+            } else {
+                if doc.values.len() >= 1000 {
+                    ui.small("Ressourcengrenze: maximal 1000 gespeicherte Werte je Dokument.");
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(400.0)
+                    .show(ui, |ui| {
+                        for (index, value) in doc.values.iter().enumerate() {
+                            ui.push_id(index, |ui| {
+                                let (label, text) = value_copy_entry(value);
+                                if ui.add(egui::Button::new(label).wrap()).clicked() {
+                                    ui.ctx().copy_text(text.to_owned());
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+            }
+        });
+        ui.separator();
+        ui.add(egui::Label::new("Gespeicherte OCR und Zusammenfassung – auch ohne PDF verfügbar. Bei langen Dokumenten können relevante Auszüge verwendet werden, nicht der gesamte Text.").wrap());
+    }
+
+    fn document_actions(&mut self, ui: &mut egui::Ui, doc: &Document) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Zusammenfassung anzeigen").clicked() {
+                self.open_summary(ui.ctx(), doc);
+            }
+            if ui
+                .add_enabled(!self.exit_started, egui::Button::new("Fragen stellen"))
+                .clicked()
+            {
+                self.open_chat(ui.ctx(), doc);
+            }
+        });
+    }
+
+    fn document_windows(&self, ctx: &egui::Context) {
+        for (id, shared) in &self.summary_windows {
+            let state = shared.lock().unwrap_or_else(|error| error.into_inner());
+            if !state.open {
+                continue;
+            }
+            let title = format!("Zusammenfassung – {}", state.title);
+            drop(state);
+            let shared = shared.clone();
+            ctx.show_viewport_deferred(
+                document_window_id("summary", id),
+                egui::ViewportBuilder::default().with_title(title).with_inner_size([720.0, 560.0]),
+                move |ctx, _| {
+                    let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
+                    if ctx.input(|input| input.viewport().close_requested()) {
+                        state.open = false;
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        return;
+                    }
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.heading(&state.title);
+                        ui.small("Gespeicherte Zusammenfassung – kein erneutes Lesen der PDF, keine neue KI-Anfrage.");
+                        if ui.button("Alles kopieren").clicked() { ctx.copy_text(state.text.clone()); }
+                        ui.separator();
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            readonly_text(ui, &state.text);
+                        });
+                    });
+                },
+            );
+        }
+        for (id, shared) in &self.chat_windows {
+            let state = shared.lock().unwrap_or_else(|error| error.into_inner());
+            if !state.open {
+                continue;
+            }
+            let title = format!("Fragen stellen – {}", state.title);
+            drop(state);
+            let shared = shared.clone();
+            let id = id.clone();
+            let sender = self.engine.sender.clone();
+            let stopping = self.windows_stopping.clone();
+            ctx.show_viewport_deferred(
+                document_window_id("chat", &id),
+                egui::ViewportBuilder::default().with_title(title).with_inner_size([760.0, 680.0]),
+                move |ctx, _| {
+                    let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
+                    if ctx.input(|input| input.viewport().close_requested()) {
+                        state.open = false;
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        return;
+                    }
+                    let stopping = stopping.load(Ordering::Acquire);
+                    egui::TopBottomPanel::bottom("chat-input").show(ctx, |ui| {
+                        if let Some(error) = &state.error {
+                            ui.colored_label(egui::Color32::LIGHT_RED, error);
+                        }
+                        if state.busy {
+                            ui.horizontal(|ui| { ui.spinner(); ui.label("Wird geladen / beantwortet…"); });
+                            ctx.request_repaint_after(Duration::from_millis(250));
+                        }
+                        ui.add(egui::TextEdit::multiline(&mut state.input)
+                            .hint_text("Frage zum Dokument…").desired_rows(3).desired_width(f32::INFINITY));
+                        let can_send = !stopping && !state.busy && !state.input.trim().is_empty();
+                        if ui.add_enabled(can_send, egui::Button::new("Senden")).clicked() {
+                            let question = state.input.clone();
+                            match sender.send(Command::AskQuestion { id: id.clone(), question: question.clone() }) {
+                                Ok(()) => {
+                                    state.busy = true;
+                                    state.error = None;
+                                    state.submitted = Some(question);
+                                }
+                                Err(_) => state.error = Some("Hintergrundprozess ist nicht mehr verfügbar.".into()),
+                            }
+                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        }
+                        if stopping { ui.label("Anwendung wird beendet – keine weiteren Fragen möglich."); }
+                    });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.heading(&state.title);
+                        ui.small("Antworten verwenden gespeicherte OCR und Zusammenfassung, auch ohne PDF. Bei langen Dokumenten können relevante Auszüge statt des gesamten Texts verwendet werden.");
+                        ui.small("Der Verlauf wird gespeichert; Antworten können Fehler enthalten.");
+                        ui.separator();
+                        egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                            for message in &state.messages {
+                                ui.push_id(&message.id, |ui| {
+                                    ui.strong(if message.role == "user" { "Sie" } else { "Assistent" });
+                                    readonly_text(ui, &message.content);
+                                    if ui.small_button("Kopieren").clicked() { ctx.copy_text(message.content.clone()); }
+                                    ui.separator();
+                                });
+                            }
+                        });
+                    });
+                },
+            );
+        }
+    }
+
     fn inbox(&mut self, ui: &mut egui::Ui) {
         ui.heading("Document inbox");
         ui.add(
@@ -631,18 +988,19 @@ impl App {
                                 .unwrap_or_default()
                                 .to_string_lossy();
                             let label = format!("{filename}\n{}", doc.status);
-                            if ui
+                            let response = ui
                                 .selectable_label(self.focused.as_ref() == Some(&doc.id), label)
-                                .on_hover_text(&doc.path)
-                                .clicked()
-                                && self.focused.as_ref() != Some(&doc.id)
-                            {
+                                .on_hover_text(&doc.path);
+                            response.context_menu(|ui| self.document_menu(ui, &doc));
+                            if response.clicked() && self.focused.as_ref() != Some(&doc.id) {
                                 self.focused = Some(doc.id.clone());
                                 self.page = 0;
                                 self.preview_key = None;
                                 self.preview_image = None;
                             }
-                        });
+                        })
+                        .response
+                        .context_menu(|ui| self.document_menu(ui, &doc));
                         if let Some(error) = &doc.error {
                             ui.colored_label(egui::Color32::LIGHT_RED, error);
                         }
@@ -673,6 +1031,7 @@ impl App {
             ui.label(format!("Original: {}", doc.original_name));
             ui.label(format!("Current: {}", doc.path));
             ui.label(format!("Status: {} · Attempts: {}", doc.status, doc.attempts));
+            self.document_actions(ui, &doc);
             if let Some(error) = &doc.error { ui.colored_label(egui::Color32::LIGHT_RED, error); }
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Open PDF").clicked() { Self::open(&doc.path); }
@@ -995,18 +1354,48 @@ impl App {
         ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Filter history…"));
         let needle = self.search.to_lowercase();
         let operations = self.operations.clone();
+        let documents = self.documents.clone();
         egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("Saved documents");
+            ui.small("Alle gespeicherten Dokumente, auch ohne Dateivorgang oder vorhandene PDF.");
+            for doc in documents.iter().filter(|doc| {
+                format!("{} {} {} {:?}", doc.original_name, doc.path, doc.status, doc.metadata)
+                    .to_lowercase().contains(&needle)
+            }) {
+                let row = ui.group(|ui| {
+                    let label = ui.add(egui::Label::new(format!("{}\n{} · {}", doc.original_name, doc.path, doc.status)).sense(egui::Sense::click()));
+                    label.context_menu(|ui| self.document_menu(ui, doc));
+                    self.document_actions(ui, doc);
+                    if ui.button("Review document").clicked() {
+                        self.focused = Some(doc.id.clone());
+                        self.page = 0;
+                        self.preview_key = None;
+                        self.view = View::Inbox;
+                    }
+                });
+                row.response.context_menu(|ui| self.document_menu(ui, doc));
+            }
+            ui.separator();
+            ui.heading("Operations");
             for operation in operations.iter().rev().filter(|op| {
                 format!("{} {} {} {}", op.source, op.destination, op.kind, op.status)
                     .to_lowercase()
                     .contains(&needle)
             }) {
-                ui.group(|ui| {
-                    ui.label(format!(
+                let document = documents.iter().find(|doc| doc.id == operation.document_id);
+                let row = ui.group(|ui| {
+                    let label = ui.add(egui::Label::new(format!(
                         "{} · {} · {}",
                         operation.timestamp, operation.kind, operation.status
-                    ));
-                    ui.label(format!("{} → {}", operation.source, operation.destination));
+                    )).sense(egui::Sense::click()));
+                    if let Some(doc) = document {
+                        label.context_menu(|ui| self.document_menu(ui, doc));
+                    }
+                    let label = ui.add(egui::Label::new(format!("{} → {}", operation.source, operation.destination)).sense(egui::Sense::click()));
+                    if let Some(doc) = document {
+                        label.context_menu(|ui| self.document_menu(ui, doc));
+                        self.document_actions(ui, doc);
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Open destination").clicked() {
                             Self::open(&operation.destination);
@@ -1027,6 +1416,9 @@ impl App {
                         }
                     });
                 });
+                if let Some(doc) = document {
+                    row.response.context_menu(|ui| self.document_menu(ui, doc));
+                }
             }
         });
     }
@@ -1406,7 +1798,7 @@ impl App {
     }
 
     fn prompt_editor(&mut self, ui: &mut egui::Ui) {
-        let names = ["correction.txt", "metadata.txt", "ranking.txt"];
+        let names = ["correction.txt", "metadata.txt", "ranking.txt", "chat.txt"];
         ui.horizontal_wrapped(|ui| {
             for (index, name) in names.iter().enumerate() {
                 if ui
@@ -1552,6 +1944,7 @@ impl eframe::App for App {
         self.settings_window(ctx);
         self.plan_window(ctx);
         self.import_window(ctx);
+        self.document_windows(ctx);
         if self.exit_started && !self.exit_requested {
             egui::Modal::new(egui::Id::new("safe-shutdown")).show(ctx, |ui| {
                 ui.heading("Stopping ScanPilot safely");
@@ -1574,12 +1967,12 @@ impl eframe::App for App {
 }
 
 fn readonly_text(ui: &mut egui::Ui, text: &str) {
-    let mut text = text.to_owned();
+    // An immutable text buffer stays selectable/copyable without accepting edits.
+    let mut text = text;
     ui.add(
         egui::TextEdit::multiline(&mut text)
             .desired_width(f32::INFINITY)
-            .desired_rows(5)
-            .interactive(false),
+            .desired_rows(5),
     );
 }
 
@@ -1695,7 +2088,8 @@ fn default_prompt(index: usize) -> &'static str {
     match index {
         0 => include_str!("../prompts/correction.txt"),
         1 => include_str!("../prompts/metadata.txt"),
-        _ => include_str!("../prompts/ranking.txt"),
+        2 => include_str!("../prompts/ranking.txt"),
+        _ => crate::llm::DEFAULT_CHAT_PROMPT,
     }
 }
 
@@ -1750,6 +2144,101 @@ fn save_diagnostic_screenshot(path: &Path, image: &egui::ColorImage) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_window_launch_requests_are_explicit_and_require_saved_ids() {
+        assert!(
+            !StartupWindows::from_args(&["scanpilot".into()])
+                .unwrap()
+                .requested()
+        );
+        let requests = StartupWindows::from_args(&[
+            "scanpilot".into(),
+            "--open-summary".into(),
+            "saved-one".into(),
+            "--open-chat".into(),
+            "saved-two".into(),
+        ])
+        .unwrap();
+        assert_eq!(requests.summary.as_deref(), Some("saved-one"));
+        assert_eq!(requests.chat.as_deref(), Some("saved-two"));
+        assert!(StartupWindows::from_args(&["--open-summary".into()]).is_err());
+        assert!(
+            StartupWindows::from_args(&["--open-chat".into(), "--open-summary".into()]).is_err()
+        );
+    }
+
+    #[test]
+    fn summary_uses_saved_metadata_without_a_pdf() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.pdf");
+        let mut document = Document::new(&missing, "fixture".into());
+        document.metadata = Some(crate::model::Metadata {
+            summary: "Gespeicherte Zusammenfassung\nZweite Zeile".into(),
+            ..Default::default()
+        });
+        assert!(!missing.exists());
+        assert_eq!(
+            stored_summary(&document),
+            "Gespeicherte Zusammenfassung\nZweite Zeile"
+        );
+        document.metadata = None;
+        assert_eq!(
+            stored_summary(&document),
+            "Keine gespeicherte Zusammenfassung vorhanden."
+        );
+    }
+
+    #[test]
+    fn multiline_value_labels_copy_the_entire_exact_value_only() {
+        let value = DocumentValue {
+            kind: "address".into(),
+            label: "Empfängeradresse".into(),
+            value: "  Erika Muster\nMusterstraße 1\n12345 Berlin  ".into(),
+            page: Some(2),
+        };
+        let (label, copied) = value_copy_entry(&value);
+        assert!(label.starts_with("Empfängeradresse · Seite 2\n"));
+        assert!(label.contains("Musterstraße 1\n12345 Berlin"));
+        assert_eq!(copied, value.value);
+        let url = DocumentValue {
+            value: "https://example.test/a?b=c".into(),
+            ..value
+        };
+        assert_eq!(value_copy_entry(&url).1, url.value);
+    }
+
+    #[test]
+    fn chat_state_is_document_scoped_and_errors_preserve_input_and_history() {
+        let first = document_window_id("chat", "first");
+        assert_eq!(first, document_window_id("chat", "first"));
+        assert_ne!(first, document_window_id("chat", "second"));
+        assert_ne!(first, document_window_id("summary", "first"));
+        let mut windows: HashMap<String, Arc<Mutex<ChatWindow>>> = HashMap::new();
+        let window = windows.entry("first".into()).or_default().clone();
+        windows.entry("second".into()).or_default();
+        let question = "Was ist der Betrag?".to_owned();
+        let mut state = window.lock().unwrap();
+        state.input = question.clone();
+        state.submitted = Some(question.clone());
+        let messages = vec![ChatMessage {
+            id: "message".into(),
+            document_id: "first".into(),
+            role: "user".into(),
+            content: question.clone(),
+            created_at: "2026-01-01".into(),
+        }];
+        state.updated(messages.clone(), true, None);
+        assert_eq!(state.input, question);
+        state.updated(messages, false, Some("Offline".into()));
+        assert_eq!(state.input, question);
+        assert_eq!(state.messages[0].content, question);
+        assert!(windows["second"].lock().unwrap().messages.is_empty());
+        state.submitted = Some(question);
+        let messages = state.messages.clone();
+        state.updated(messages, false, None);
+        assert!(state.input.is_empty());
+    }
 
     #[test]
     fn diagnostic_capture_is_opt_in_and_requires_an_absolute_path() {
@@ -1820,6 +2309,7 @@ mod tests {
         assert_eq!(default_prompt(0), crate::llm::DEFAULT_CORRECTION_PROMPT);
         assert_eq!(default_prompt(1), crate::llm::DEFAULT_ANALYSIS_PROMPT);
         assert_eq!(default_prompt(2), crate::llm::DEFAULT_RANKING_PROMPT);
+        assert_eq!(default_prompt(3), crate::llm::DEFAULT_CHAT_PROMPT);
     }
 
     #[test]

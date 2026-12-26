@@ -59,3 +59,30 @@ fn proposed_child_keeps_its_known_existing_parent_identity() {
     assert_eq!(result[0].path, parent.path.to_string_lossy());
     assert_eq!(result[0].new_components, vec!["Example"]);
 }
+
+#[test]
+fn explicit_manual_folder_picker_is_accepted_only_inside_allowed_roots() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let archive = temp.path().join("archive");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir(&archive)?;
+    std::fs::create_dir(&outside)?;
+    let mut config = scanpilot::config::Config::default();
+    config.archive.roots = vec![archive.clone()];
+    let mut selection = Destination {
+        directory_id: String::new(),
+        path: archive.to_string_lossy().into(),
+        reason: "Explicit user folder selection".into(),
+        new_components: vec![],
+    };
+    assert_eq!(
+        scanpilot::index::validate_destination(&config, &selection, false)?,
+        archive.canonicalize()?
+    );
+    selection.directory_id = "fabricated-model-id".into();
+    assert!(scanpilot::index::validate_destination(&config, &selection, false).is_err());
+    selection.directory_id.clear();
+    selection.path = outside.to_string_lossy().into();
+    assert!(scanpilot::index::validate_destination(&config, &selection, false).is_err());
+    Ok(())
+}

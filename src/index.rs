@@ -290,7 +290,9 @@ fn safe_component(value: &str) -> bool {
 /// Inspect suggestions without modifying the archive.
 pub fn preview_destination(config: &Config, destination: &Destination) -> Result<PathBuf> {
     let parent = canonical_directory(Path::new(&destination.path))?;
-    if destination.directory_id != id(&parent) {
+    // Empty IDs are reserved for the explicit GUI folder picker. Model outputs
+    // must pass the known-ID filter before reaching a user filing command.
+    if !destination.directory_id.is_empty() && destination.directory_id != id(&parent) {
         bail!("Unknown or stale directory ID");
     }
     let roots = config

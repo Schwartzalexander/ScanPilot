@@ -59,6 +59,24 @@ There is no learning from user choices. Archive hash scanning is explicit, local
 resource limited and independent of classification. SHA-256 identifies byte-exact
 duplicates only, not visually equivalent scans.
 
+### Durable document knowledge
+
+Schema 2 adds document-scoped `chat_messages`, ordered by insertion sequence.
+Existing `documents.body` JSON retains the summary and extracted text values;
+new JSON fields have serde defaults for schema-1 profile compatibility. Startup
+backfills values from saved corrected/fresh OCR, never by reopening a missing PDF.
+Summary and chat are native deferred viewports and do not depend on file existence.
+
+Q&A reads only persisted profile context. Its local-only client supplies all text
+when it fits, otherwise lexically selected page excerpts plus the stored summary.
+Full chat history remains in SQLite even when only recent complete turns fit in
+the model request. Context/history omissions are disclosed. Failed/interrupted
+requests retain the user question and a clearly marked local status entry rather
+than poisoning the conversation with a permanently unmatched turn.
+
+These records are unencrypted and retained until the profile is explicitly
+managed by the user. Removing a PDF does not remove its cached information.
+
 ## Restart and cancellation
 
 Completed OCR and metadata are committed before proceeding to later stages.

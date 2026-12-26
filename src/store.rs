@@ -1,6 +1,6 @@
-use crate::model::{Document, Operation};
-use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, params};
+use crate::model::{ChatMessage, Document, Operation};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{path::Path, sync::Mutex};
 
 /// One serialized SQLite connection; all durable filesystem intents live here.
@@ -10,11 +10,12 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let connection = Connection::open(path).context("Open application database")?;
+        let mut connection = Connection::open(path).context("Open application database")?;
         connection.busy_timeout(std::time::Duration::from_secs(10))?;
         connection.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
+             PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL);
              INSERT INTO schema_version SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM schema_version);
              CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, body TEXT NOT NULL);
@@ -26,8 +27,25 @@ impl Store {
         )?;
         let version: i64 =
             connection.query_row("SELECT version FROM schema_version", [], |row| row.get(0))?;
-        if version != 1 {
+        if !(1..=2).contains(&version) {
             bail!("Unsupported database schema {version}");
+        }
+        if version == 1 {
+            let migration = connection.transaction()?;
+            migration.execute_batch(
+                "CREATE TABLE IF NOT EXISTS chat_messages(
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id TEXT NOT NULL UNIQUE,
+                    document_id TEXT NOT NULL REFERENCES documents(id),
+                    role TEXT NOT NULL CHECK(role IN ('user','assistant')),
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL);
+                 CREATE INDEX IF NOT EXISTS chat_messages_document
+                    ON chat_messages(document_id,sequence);
+                 UPDATE schema_version SET version=2;
+                 PRAGMA user_version=2;",
+            )?;
+            migration.commit()?;
         }
         Ok(Self {
             connection: Mutex::new(connection),
@@ -42,6 +60,55 @@ impl Store {
 
     pub fn documents(&self) -> Result<Vec<Document>> {
         self.list("SELECT body FROM documents ORDER BY id")
+    }
+
+    pub fn document(&self, id: &str) -> Result<Option<Document>> {
+        let body: Option<String> = self
+            .lock()?
+            .query_row("SELECT body FROM documents WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        body.map(|body| serde_json::from_str(&body).context("Read saved document profile"))
+            .transpose()
+    }
+
+    pub fn chat_messages(&self, document_id: &str) -> Result<Vec<ChatMessage>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id,document_id,role,content,created_at FROM chat_messages
+             WHERE document_id=?1 ORDER BY sequence",
+        )?;
+        let messages = statement.query_map([document_id], |row| {
+            Ok(ChatMessage {
+                id: row.get(0)?,
+                document_id: row.get(1)?,
+                role: row.get(2)?,
+                content: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        Ok(messages.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn append_chat_message(&self, message: &ChatMessage) -> Result<()> {
+        ensure!(
+            matches!(message.role.as_str(), "user" | "assistant"),
+            "Invalid document chat role"
+        );
+        ensure!(
+            !message.content.trim().is_empty() && message.content.chars().count() <= 65536,
+            "Document chat message is empty or exceeds 65536 characters"
+        );
+        ensure!(
+            uuid::Uuid::parse_str(&message.id).is_ok(),
+            "Invalid document chat message ID"
+        );
+        self.lock()?.execute(
+            "INSERT INTO chat_messages(id,document_id,role,content,created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![message.id,message.document_id,message.role,message.content,message.created_at],
+        )?;
+        Ok(())
     }
 
     pub fn operations(&self) -> Result<Vec<Operation>> {
@@ -168,6 +235,79 @@ mod tests {
         assert!(!store.hash_scan_coverage()?[0].1);
         store.set_hash_scan_coverage(Path::new("archive"), true, 2)?;
         assert_eq!(store.hash_scan_coverage()?[0], ("archive".into(), true, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_profile_migrates_without_losing_documents_and_chat_survives_missing_pdf() -> Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("state.db");
+        let doc = Document::new(
+            &directory.path().join("already-missing.pdf"),
+            "synthetic".into(),
+        );
+        let mut legacy = serde_json::to_value(&doc)?;
+        legacy.as_object_mut().unwrap().remove("values");
+        legacy.as_object_mut().unwrap().remove("values_version");
+        {
+            let connection = Connection::open(&path)?;
+            connection.execute_batch(
+                "CREATE TABLE schema_version(version INTEGER NOT NULL);
+                INSERT INTO schema_version VALUES(1);
+                CREATE TABLE documents(id TEXT PRIMARY KEY,body TEXT NOT NULL);",
+            )?;
+            connection.execute(
+                "INSERT INTO documents VALUES(?1,?2)",
+                params![doc.id, legacy.to_string()],
+            )?;
+        }
+        let store = Store::open(&path)?;
+        assert_eq!(store.document(&doc.id)?.unwrap().values_version, 0);
+        assert!(!Path::new(&doc.path).exists());
+        let message = ChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            document_id: doc.id.clone(),
+            role: "user".into(),
+            content: "Welche Vertragsnummer ist angegeben?".into(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        store.append_chat_message(&message)?;
+        drop(store);
+        let store = Store::open(&path)?;
+        assert_eq!(store.chat_messages(&doc.id)?[0].content, message.content);
+        assert_eq!(store.documents()?.len(), 1);
+        let version: i64 =
+            store
+                .lock()?
+                .query_row("SELECT version FROM schema_version", [], |row| row.get(0))?;
+        assert_eq!(version, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_is_document_scoped_and_rejects_unknown_documents_and_roles() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("state.db"))?;
+        let first = Document::new(Path::new("one.pdf"), "one".into());
+        let second = Document::new(Path::new("two.pdf"), "two".into());
+        store.save(&first)?;
+        store.save(&second)?;
+        let mut message = ChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            document_id: first.id.clone(),
+            role: "assistant".into(),
+            content: "Saved answer".into(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        store.append_chat_message(&message)?;
+        assert!(store.chat_messages(&second.id)?.is_empty());
+        message.id = uuid::Uuid::new_v4().to_string();
+        message.document_id = "unknown".into();
+        assert!(store.append_chat_message(&message).is_err());
+        message.document_id = first.id.clone();
+        message.role = "system".into();
+        assert!(store.append_chat_message(&message).is_err());
         Ok(())
     }
 }

@@ -26,6 +26,8 @@ directories. No development test processes the user's real scan inbox/archive.
 | Tray, single instance, autostart | `platform.rs`, Windows mutex, bounded localhost IPC, HKCU Run | Real first/second instance and IPC tests; native menu click paths still require hands-on verification |
 | Native notifications | WinRT toast, HKCU identity/protocol | Actual delivery and Notification Center history verified; diagnostic removes only its own notification |
 | Logo and portable packaging | Original SVG/PNG/ICO, resource icon, PowerShell scripts | Embedded icon and actual window rendering checked; deployment/ZIP result recorded in ledger |
+| Persistent summaries and document chat | Native document windows, SQLite schema 2, local Ollama | Missing-PDF summary tests, real mocked request/context checks, restart history and interrupted-turn recovery |
+| Copyable recognized values | `values.rs`, saved document profiles and multiline context submenu | URLs, email, German Unicode/multiline addresses, codes/IBAN, phone deduplication and exact clipboard payload tests |
 
 ## Deliberate safe boundaries
 
