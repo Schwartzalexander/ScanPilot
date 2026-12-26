@@ -11,8 +11,8 @@
 - [x] Native lifecycle smoke: hidden startup, OPEN/DOC activation, tray Open/Settings/History/Exit,
   close-to-tray, repeated hide/minimize/restore and rendered UI.
 - [x] Three distinct summary/chat/root windows, saved context without PDF, graceful close.
-- [ ] Deploy 0.2.2 and verify executable/ZIP and unchanged user configuration/database.
-- [ ] Commit and push the verified update.
+- [x] Deploy 0.2.2 and verify executable/ZIP and unchanged user configuration/database.
+- [x] Commit and push the verified update (`04ad715`).
 
 The user confirmed closing ScanPilot through Exit for isolated tests and installation.
 No tests use the user's inbox, archive or profile.
@@ -22,6 +22,15 @@ Native smoke artifacts:
 under the approved OpenCode temporary directory. Tray menu tests send native
 WM_COMMAND to the isolated process's registered tray menu routes; they do not
 claim a physical mouse click on Explorer's tray or an actual Windows toast.
+
+### 0.2.2 delivery verification
+- Deployed executable product version: **0.2.2**.
+- Release/deployed/ZIP executable SHA-256:
+  `3F3D3A5DCF80F1D73953BB93D5AB50B801F1ED150D08A81A6975ED040C865AB8`.
+- All four pre-update profile files, including configuration and SQLite/WAL state,
+  retained their exact byte hashes.
+- Portable runtime and private-state exclusion checks passed.
+- The live application remains closed so the user can start the updated version.
 
 ## 0.2.1 correction reliability fix
 - [x] Diagnose the user's page/line-ID correction error.
