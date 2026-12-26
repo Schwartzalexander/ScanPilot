@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2 — Restore hidden windows reliably
+
+- Restore the process-owned native main window before handling tray or notification activation.
+- Explicitly wake the GUI when tray commands or single-instance activations arrive.
+- Preserve maximized windows and unregister activation callbacks with the GUI lifetime.
+- Exercise hidden startup, repeated hidden/minimized activation, notification document
+  routing, native tray menu callbacks and close-to-tray in isolated Windows smoke tests.
+
 ## 0.2.1 — Non-blocking, verified OCR correction
 
 - Align valid correction responses by stable IDs rather than response order.

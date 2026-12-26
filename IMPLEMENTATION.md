@@ -1,5 +1,28 @@
 # ScanPilot implementation ledger
 
+## 0.2.2 hidden-window activation fix
+- [x] Diagnose the live root window: hidden, not minimized or off-screen.
+- [x] Temporarily restore the existing window without terminating the process or resetting state.
+- [x] Register a lifetime-scoped GUI wake callback and borrowed native root HWND.
+- [x] Wake the GUI for every tray command and single-instance OPEN/DOC activation.
+- [x] Reveal only the process-owned root HWND; preserve maximization on ordinary activation.
+- [x] Add regression coverage for wake dispatch, reentrant callbacks and registration lifetime.
+- [x] Strict Clippy, 111 passing tests (5 environment-dependent skips), release build.
+- [x] Native lifecycle smoke: hidden startup, OPEN/DOC activation, tray Open/Settings/History/Exit,
+  close-to-tray, repeated hide/minimize/restore and rendered UI.
+- [x] Three distinct summary/chat/root windows, saved context without PDF, graceful close.
+- [ ] Deploy 0.2.2 and verify executable/ZIP and unchanged user configuration/database.
+- [ ] Commit and push the verified update.
+
+The user confirmed closing ScanPilot through Exit for isolated tests and installation.
+No tests use the user's inbox, archive or profile.
+Native smoke artifacts:
+`scanpilot-ui-smoke-de27311ea3ed41a88a2ded34a7b28842` and
+`scanpilot-document-windows-78d78bbf24b1481eb48ba80a9697dc5e`
+under the approved OpenCode temporary directory. Tray menu tests send native
+WM_COMMAND to the isolated process's registered tray menu routes; they do not
+claim a physical mouse click on Explorer's tray or an actual Windows toast.
+
 ## 0.2.1 correction reliability fix
 - [x] Diagnose the user's page/line-ID correction error.
 - [x] Align reordered responses by identity; still reject missing/duplicate/unknown IDs.

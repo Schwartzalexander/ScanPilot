@@ -29,6 +29,90 @@ pub enum TrayCommand {
     Exit,
 }
 
+struct GuiActivation {
+    hwnd: Option<isize>,
+    repaint: Box<dyn Fn() + Send + Sync>,
+}
+
+static GUI_ACTIVATION: Mutex<Option<Arc<GuiActivation>>> = Mutex::new(None);
+
+/// Keeps native activation registered only while its GUI context is alive.
+pub struct GuiActivationGuard(Arc<GuiActivation>);
+
+pub fn install_gui_activation(
+    hwnd: Option<isize>,
+    repaint: impl Fn() + Send + Sync + 'static,
+) -> GuiActivationGuard {
+    let activation = Arc::new(GuiActivation {
+        hwnd,
+        repaint: Box::new(repaint),
+    });
+    *GUI_ACTIVATION.lock().unwrap_or_else(|e| e.into_inner()) = Some(activation.clone());
+    GuiActivationGuard(activation)
+}
+
+impl Drop for GuiActivationGuard {
+    fn drop(&mut self) {
+        let mut current = GUI_ACTIVATION.lock().unwrap_or_else(|e| e.into_inner());
+        if current.as_ref().is_some_and(|a| Arc::ptr_eq(a, &self.0)) {
+            *current = None;
+        }
+    }
+}
+
+fn wake_gui(reveal: bool) {
+    // Never invoke a GUI callback under the registration lock.
+    let activation = GUI_ACTIVATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(activation) = activation {
+        if reveal {
+            restore_native_window(activation.hwnd);
+        }
+        (activation.repaint)();
+    }
+}
+
+pub fn restore_main_window() {
+    wake_gui(true);
+}
+
+#[cfg(windows)]
+fn restore_native_window(hwnd: Option<isize>) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn ShowWindowAsync(hwnd: isize, command: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+    if let Some(hwnd) = hwnd {
+        // SAFETY: verify the borrowed HWND still belongs to this process before use.
+        // SW_SHOW preserves maximized windows; SW_RESTORE is only for minimized ones.
+        unsafe {
+            let mut pid = 0;
+            if GetWindowThreadProcessId(hwnd, &mut pid) != 0 && pid == std::process::id() {
+                ShowWindowAsync(hwnd, if IsIconic(hwnd) != 0 { 9 } else { 5 });
+                SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn restore_native_window(_: Option<isize>) {}
+
+fn dispatch_tray(sender: &Sender<TrayCommand>, command: TrayCommand) {
+    let reveal = matches!(
+        command,
+        TrayCommand::Open | TrayCommand::Settings | TrayCommand::History | TrayCommand::Exit
+    );
+    if sender.send(command).is_ok() {
+        wake_gui(reveal);
+    }
+}
+
 pub struct TrayHandle {
     _icon: TrayIcon,
     pause: MenuItem,
@@ -52,6 +136,7 @@ impl TrayHandle {
         for (text, command) in items {
             let item = MenuItem::new(text, true, None);
             menu.append(&item)?;
+            tracing::info!("Tray route {command:?}: {}", item.id().0);
             routes.push((item.id().clone(), command.clone()));
             if command == TrayCommand::Pause {
                 pause = Some(item);
@@ -60,7 +145,7 @@ impl TrayHandle {
         let menu_sender = sender.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if let Some((_, command)) = routes.iter().find(|(id, _)| *id == event.id) {
-                let _ = menu_sender.send(command.clone());
+                dispatch_tray(&menu_sender, command.clone());
             }
         }));
         TrayIconEvent::set_event_handler(Some(move |event| {
@@ -72,7 +157,7 @@ impl TrayHandle {
                     ..
                 }
             ) {
-                let _ = sender.send(TrayCommand::Open);
+                dispatch_tray(&sender, TrayCommand::Open);
             }
         }));
         let image =
@@ -242,6 +327,7 @@ fn enqueue_activation(id: String) {
     {
         queue.push_back(id);
     }
+    wake_gui(true);
 }
 
 /// Poll from the UI update loop. Empty string means focus only; otherwise document ID.
@@ -537,6 +623,27 @@ mod tests {
 
     #[test]
     fn localhost_ipc_routes_initial_document_later_document_and_focus() {
+        use std::sync::atomic::AtomicUsize;
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let observed = wakes.clone();
+        let guard = install_gui_activation(None, move || {
+            // Reentrant registration access proves callbacks run outside the lock.
+            drop(GUI_ACTIVATION.lock().unwrap());
+            observed.fetch_add(1, Ordering::SeqCst);
+        });
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for command in [
+            TrayCommand::Open,
+            TrayCommand::Settings,
+            TrayCommand::History,
+            TrayCommand::Pause,
+            TrayCommand::Refresh,
+            TrayCommand::Exit,
+        ] {
+            dispatch_tray(&sender, command.clone());
+            assert_eq!(receiver.recv().unwrap(), command);
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 6);
         let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);
@@ -558,5 +665,11 @@ mod tests {
         );
         assert_eq!(take_activation().as_deref(), Some(""));
         drop(instance);
+        assert_eq!(wakes.load(Ordering::SeqCst), 9);
+        let replacement = install_gui_activation(None, || {});
+        drop(guard);
+        assert!(GUI_ACTIVATION.lock().unwrap().is_some());
+        drop(replacement);
+        assert!(GUI_ACTIVATION.lock().unwrap().is_none());
     }
 }

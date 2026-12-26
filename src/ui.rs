@@ -311,6 +311,7 @@ struct App {
     chat_windows: HashMap<String, Arc<Mutex<ChatWindow>>>,
     windows_stopping: Arc<AtomicBool>,
     startup_windows: StartupWindows,
+    _gui_activation: crate::platform::GuiActivationGuard,
 }
 
 impl App {
@@ -324,6 +325,17 @@ impl App {
     ) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         cc.egui_ctx.set_embed_viewports(false);
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let hwnd = cc
+            .window_handle()
+            .ok()
+            .and_then(|handle| match handle.as_raw() {
+                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+                _ => None,
+            });
+        let repaint = cc.egui_ctx.clone();
+        let gui_activation =
+            crate::platform::install_gui_activation(hwnd, move || repaint.request_repaint());
         let (tx, tray_events) = mpsc::channel();
         let mut errors = Vec::new();
         let tray = match TrayHandle::new(tx) {
@@ -385,6 +397,7 @@ impl App {
             exit_requested: false,
             exit_started: false,
             first_frame: true,
+            _gui_activation: gui_activation,
             activation_requested: crate::platform::activation_from_args().is_some()
                 || screenshot_output.is_some()
                 || startup_windows.requested(),
@@ -428,6 +441,7 @@ impl App {
     }
 
     fn reveal(ctx: &egui::Context) {
+        crate::platform::restore_main_window();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
