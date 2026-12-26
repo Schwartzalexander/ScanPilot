@@ -59,6 +59,16 @@ pub struct ChatMessage {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrectionState {
+    #[default]
+    Pending,
+    Completed,
+    Fallback,
+    Disabled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Document {
     pub id: String,
@@ -71,6 +81,14 @@ pub struct Document {
     pub error: Option<String>,
     pub pages: Vec<OcrPage>,
     pub corrected_pages: Vec<OcrPage>,
+    #[serde(default)]
+    pub correction_state: CorrectionState,
+    #[serde(default)]
+    pub correction_fallback_pages: Vec<usize>,
+    #[serde(default)]
+    pub processing_warnings: Vec<String>,
+    #[serde(default)]
+    pub text_layer_rewrite_skipped: bool,
     pub metadata: Option<Metadata>,
     #[serde(default)]
     pub values: Vec<DocumentValue>,
@@ -101,6 +119,10 @@ impl Document {
             error: None,
             pages: vec![],
             corrected_pages: vec![],
+            correction_state: CorrectionState::Pending,
+            correction_fallback_pages: vec![],
+            processing_warnings: vec![],
+            text_layer_rewrite_skipped: false,
             metadata: None,
             values: vec![],
             values_version: 0,

@@ -44,6 +44,11 @@ database while the application is running.
   When enabled and supported by the correction model, rendered page images are also
   supplied locally as evidence. Text-only models are never described as visually
   verifying a scan.
+- Correction responses are matched by stable page/line IDs; harmless reordering
+  is accepted. Dense pages use bounded line batches. If correction still fails,
+  ScanPilot continues with **complete fresh OCR**, marks the affected pages with
+  an amber warning and preserves their original PDF text layer. It never uses an
+  incomplete model response as document text.
 - ScanPilot renames a successfully analyzed PDF **in the inbox**.
 - Select a filename independently of the destination. Review the full destination
   path and explicitly confirm filing. No automatic archive moves or duplicate deletion.
@@ -150,6 +155,17 @@ Actual embedded text replacement is opt-in and irreversible after success. It is
 restricted to safely supported scan-only PDFs; signed and feature-rich documents
 are rejected rather than destructively flattened. Rename/move undo does not undo
 OCR replacement. LLM transcription is not a guarantee of accuracy.
+
+An OCR correction warning is not a failed document: naming, summary, questions,
+copyable values and approved filing remain available using fresh OCR. Details
+offer **Continue with fresh OCR** and **Retry OCR correction**. The first is a
+per-document choice, not a global switch. Retrying correction reuses cached OCR.
+Old jobs blocked by the earlier page/line-ID error are queued again on upgrade.
+
+If optional embedded text replacement cannot safely preserve a PDF, only that
+optional step is skipped with a warning; the original PDF content is retained.
+Corrupt/encrypted PDFs, unavailable Ollama and genuine filesystem failures still
+produce actionable errors rather than fabricated results.
 
 Directory-path embeddings are optional and off by default. To enable them, select
 an installed Ollama embedding model and set `archive.use_embeddings = true`.

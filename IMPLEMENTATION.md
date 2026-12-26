@@ -1,5 +1,24 @@
 # ScanPilot implementation ledger
 
+## 0.2.1 correction reliability fix
+- [x] Diagnose the user's page/line-ID correction error.
+- [x] Align reordered responses by identity; still reject missing/duplicate/unknown IDs.
+- [x] Bound dense-page correction to complete-line batches (at most 24 lines).
+- [x] Continue with complete fresh OCR for failed correction pages; retain other verified corrections.
+- [x] Persist amber warnings independently of actual job errors.
+- [x] Skip PDF text replacement on correction fallback or unsafe optional rewriting.
+- [x] Add per-document fresh-OCR continuation and correction retry actions.
+- [x] Recover legacy blocked correction jobs from cached OCR on startup.
+- [x] Regression suite: 111 passed, 5 environment-dependent tests skipped.
+- [x] Final release/model smoke: actual Qwen corrected all 80 lines of a dense synthetic scan.
+- [x] Native Windows window/resize/single-instance smoke passed for 0.2.1.
+- [ ] Deploy after the running app exits safely, preserve configuration/database, verify ZIP.
+- [ ] Commit/push the fix and final delivery record.
+
+No tests read or modify the user's actual PDFs. A running deployed ScanPilot was
+detected; replacement must not force-kill it or discard pending work.
+The user explicitly confirmed exiting the old application for the update.
+
 ## Milestones
 - [x] Inspect specification, repository and reference deployment script.
 - [x] Define module boundaries and portable application layout.

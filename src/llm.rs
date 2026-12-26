@@ -332,8 +332,10 @@ impl Ollama {
                 let content = envelope["message"]["content"]
                     .as_str()
                     .context("Ollama response has no message content")?;
-                let output: T = serde_json::from_str(content)
-                    .context("Model output does not match the required JSON schema")?;
+                // Parser errors can include model-authored field names/document text.
+                let output: T = serde_json::from_str(content).map_err(|_| {
+                    anyhow::anyhow!("Model output does not match the required JSON schema")
+                })?;
                 validate(&output)?;
                 Ok(output)
             })();
@@ -415,55 +417,65 @@ impl Ollama {
             self.prompt("correction.txt", DEFAULT_CORRECTION_PROMPT)?,
             page.number
         );
-        let input = json!({"pages":[{
-            "number":page.number, "original_text":page.original_text,
-            "lines":page.lines.iter().map(|line| json!({"id":line.id,"text":line.text})).collect::<Vec<_>>()
-        }]});
-        let mut output: Correction = self.structured_message(
-            &self.correction_model,
-            &prompt,
-            (&input, Some(png)),
-            correction_schema(),
-            |output: &Correction| validate_correction(output, &[page]),
-        )?;
-        let mut corrected = page.clone();
-        for (line, changed) in corrected.lines.iter_mut().zip(output.pages.remove(0).lines) {
-            line.text = changed.text;
-        }
-        Ok(corrected)
+        self.correct_page_batches(page, &prompt, Some(png))
     }
 
     pub fn correct(&self, pages: &[OcrPage]) -> Result<Vec<OcrPage>> {
         crate::pdf::validate_pages(pages)?;
         let prompt = self.prompt("correction.txt", DEFAULT_CORRECTION_PROMPT)?;
-        let budget = self.budget(&prompt)?;
-        let mut corrected = pages.to_vec();
-        // Whole-page correction preserves the complete old-text evidence and stable line coverage.
-        let batches = pack_values(pages.iter().map(|page| json!({
-            "number":page.number, "original_text":page.original_text,
-            "lines":page.lines.iter().map(|line| json!({"id":line.id,"text":line.text})).collect::<Vec<_>>()
-        })).collect(), budget.saturating_sub(32), self.batch_size)?;
-        for batch in batches {
-            let expected: Vec<_> = batch
-                .iter()
-                .map(|value| {
-                    let number = value["number"].as_u64().unwrap_or(0) as usize;
-                    &pages[number - 1]
-                })
-                .collect();
-            let output: Correction = self.structured(
-                &self.correction_model,
-                &prompt,
-                &json!({"pages":batch}),
-                correction_schema(),
-                |output: &Correction| validate_correction(output, &expected),
-            )?;
-            for page in output.pages {
-                for (line, changed) in corrected[page.number - 1].lines.iter_mut().zip(page.lines) {
-                    line.text = changed.text;
-                }
-            }
+        pages
+            .iter()
+            .map(|page| self.correct_page_batches(page, &prompt, None))
+            .collect()
+    }
+
+    fn correct_page_batches(
+        &self,
+        page: &OcrPage,
+        prompt: &str,
+        image: Option<&[u8]>,
+    ) -> Result<OcrPage> {
+        let budget = self.budget(prompt)?;
+        let values = page
+            .lines
+            .iter()
+            .map(|line| json!({"id":line.id,"text":line.text}))
+            .collect();
+        // Bound both echo-ID count and bytes, leaving space for optional old-text evidence.
+        // A single oversized OCR line is an explicit error, never a truncated success.
+        let mut batches = pack_values(values, budget.saturating_sub(256) / 2, 24)?;
+        if batches.is_empty() {
+            batches.push(Vec::new());
         }
+        let mut corrected = page.clone();
+        let mut start = 0;
+        for batch in batches {
+            self.check_cancelled()?;
+            let end = start + batch.len();
+            let mut expected = page.clone();
+            expected.lines = page.lines[start..end].to_vec();
+            let input = correction_input(page, batch, start, budget)?;
+            let output: Correction = self.structured_message(
+                &self.correction_model,
+                prompt,
+                (&input, image),
+                correction_schema(&[&expected]),
+                |output: &Correction| validate_correction(output, &[&expected]),
+            )?;
+            // Validate before applying anything; identity, not output order, binds text to geometry.
+            let aligned = realign_correction(output, &[&expected])?;
+            for (line, changed) in corrected.lines[start..end]
+                .iter_mut()
+                .zip(&aligned[0].lines)
+            {
+                line.text.clone_from(&changed.text);
+            }
+            start = end;
+        }
+        ensure!(
+            start == page.lines.len(),
+            "Correction coverage is incomplete"
+        );
         Ok(corrected)
     }
 
@@ -1008,20 +1020,102 @@ struct CorrectedLine {
     text: String,
 }
 
+/// Old extracted text is optional evidence, not the OCR being corrected. Bound it separately;
+/// all supplied OCR line strings remain complete, even when old evidence is excerpted.
+fn correction_input(
+    page: &OcrPage,
+    lines: Vec<Value>,
+    start_line: usize,
+    budget: usize,
+) -> Result<Value> {
+    let terms = lines
+        .iter()
+        .flat_map(|line| chat_terms(line["text"].as_str().unwrap_or("")))
+        .filter(|term| term.len() >= 4)
+        .collect::<HashSet<_>>();
+    // Prefer a source paragraph sharing evidence with this batch. If no words match,
+    // use approximate page position; old PDF extraction need not align with OCR geometry.
+    let mut offset = page.original_text.len().saturating_mul(start_line) / page.lines.len().max(1);
+    let mut best = 0;
+    let mut position = 0;
+    for paragraph in page.original_text.split_inclusive('\n') {
+        let score = chat_terms(paragraph).intersection(&terms).count();
+        if score > best {
+            best = score;
+            offset = position;
+        }
+        position += paragraph.len();
+    }
+    let mut bytes = page.original_text.len().min(1024);
+    loop {
+        let mut start = offset.min(page.original_text.len().saturating_sub(bytes));
+        while !page.original_text.is_char_boundary(start) {
+            start -= 1;
+        }
+        let mut end = (start + bytes).min(page.original_text.len());
+        while !page.original_text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let complete = start == 0 && end == page.original_text.len();
+        let input = json!({"pages":[{
+            "number":page.number,
+            "lines":lines,
+            "original_text":&page.original_text[start..end],
+            "original_text_scope":if complete {"complete_optional_evidence"} else {
+                "excerpt_only_optional_evidence; other old text omitted; all batch OCR lines are complete"
+            }
+        }]});
+        if serde_json::to_vec(&input)?.len() <= budget {
+            return Ok(input);
+        }
+        ensure!(
+            bytes > 0,
+            "Complete OCR line batch does not fit context; increase context_tokens. No OCR text was truncated."
+        );
+        bytes /= 2;
+    }
+}
+
 fn validate_correction(output: &Correction, expected: &[&OcrPage]) -> Result<()> {
     ensure!(
         output.pages.len() == expected.len(),
         "Correction omitted or added pages"
     );
-    for (page, old) in output.pages.iter().zip(expected) {
+    let known: HashMap<_, _> = expected.iter().map(|page| (page.number, *page)).collect();
+    ensure!(
+        known.len() == expected.len(),
+        "Duplicate expected page numbers"
+    );
+    let mut seen_pages = HashSet::new();
+    for page in &output.pages {
+        let old = known
+            .get(&page.number)
+            .context("Correction contains an unknown page number")?;
         ensure!(
-            page.number == old.number && page.lines.len() == old.lines.len(),
-            "Correction omitted, added, or reordered page/line IDs"
+            seen_pages.insert(page.number),
+            "Correction contains duplicate pages"
         );
-        for (line, old) in page.lines.iter().zip(&old.lines) {
+        ensure!(
+            page.lines.len() == old.lines.len(),
+            "Correction omitted or added line IDs"
+        );
+        let known_lines: HashMap<_, _> = old
+            .lines
+            .iter()
+            .map(|line| (line.id.as_str(), line))
+            .collect();
+        ensure!(
+            known_lines.len() == old.lines.len(),
+            "Duplicate expected OCR line IDs"
+        );
+        let mut seen_lines = HashSet::new();
+        for line in &page.lines {
+            let old = known_lines
+                .get(line.id.as_str())
+                .context("Correction contains an unknown stable OCR line ID")?;
             ensure!(
-                line.id == old.id,
-                "Correction changed or reordered stable OCR line IDs"
+                seen_lines.insert(line.id.as_str()),
+                "Correction contains duplicate stable OCR line IDs"
             );
             ensure!(
                 line.text.len() <= 65536 && !line.text.chars().any(|c| c.is_control()),
@@ -1034,6 +1128,35 @@ fn validate_correction(output: &Correction, expected: &[&OcrPage]) -> Result<()>
         }
     }
     Ok(())
+}
+
+fn realign_correction(output: Correction, expected: &[&OcrPage]) -> Result<Vec<OcrPage>> {
+    validate_correction(&output, expected)?;
+    let mut pages: HashMap<_, _> = output
+        .pages
+        .into_iter()
+        .map(|page| (page.number, page))
+        .collect();
+    expected
+        .iter()
+        .map(|original| {
+            let page = pages
+                .remove(&original.number)
+                .context("Correction page coverage is incomplete")?;
+            let mut lines: HashMap<_, _> = page
+                .lines
+                .into_iter()
+                .map(|line| (line.id, line.text))
+                .collect();
+            let mut corrected = (*original).clone();
+            for line in &mut corrected.lines {
+                line.text = lines
+                    .remove(&line.id)
+                    .context("Correction line coverage is incomplete")?;
+            }
+            Ok(corrected)
+        })
+        .collect()
 }
 
 // Explicit helper ensures all metadata keys are required, including nullable keys.
@@ -1258,11 +1381,32 @@ fn string_schema() -> Value {
 fn array_schema(items: Value) -> Value {
     json!({"type":"array","items":items})
 }
-fn correction_schema() -> Value {
+fn correction_schema(expected: &[&OcrPage]) -> Value {
+    let variants: Vec<_> = expected.iter().map(|page| {
+        let ids: Vec<_> = page.lines.iter().map(|line| line.id.as_str()).collect();
+        let mut lines = array_schema(strict_object(
+            json!({"id":{"type":"string","enum":ids},"text":{"type":"string","maxLength":65536}}),
+            &["id","text"],
+        ));
+        // An empty enum is not a valid JSON schema. An empty array has no item instances.
+        if ids.is_empty() {
+            lines["items"]["properties"]["id"] = string_schema();
+        }
+        lines["minItems"] = json!(ids.len());
+        lines["maxItems"] = json!(ids.len());
+        strict_object(json!({
+            "number":{"type":"integer","enum":[page.number]}, "lines":lines
+        }), &["number","lines"])
+    }).collect();
+    // Single-page batches avoid conditional schemas unsupported by some Ollama versions.
+    let items = if variants.len() == 1 {
+        variants.into_iter().next().unwrap()
+    } else {
+        json!({"anyOf":variants})
+    };
     strict_object(
-        json!({"pages":array_schema(strict_object(json!({
-        "number":{"type":"integer"},"lines":array_schema(strict_object(json!({"id":string_schema(),"text":string_schema()}), &["id","text"]))
-    }), &["number","lines"]))}),
+        json!({"pages":{"type":"array","items":items,
+            "minItems":expected.len(),"maxItems":expected.len()}}),
         &["pages"],
     )
 }
@@ -1785,7 +1929,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_or_reordered_lines() {
+    fn rejects_missing_unknown_or_erased_lines() {
         let page = sample();
         for output in [
             json!({"pages":[]}),
@@ -1796,6 +1940,342 @@ mod tests {
             let output: Correction = serde_json::from_value(output).unwrap();
             assert!(validate_correction(&output, &[&page]).is_err());
         }
+    }
+
+    #[test]
+    fn harmless_page_and_line_reordering_is_realigned_by_identity() {
+        let mut first = sample();
+        let mut second_line = first.lines[0].clone();
+        second_line.id = "p1-l2".into();
+        second_line.text = "Date 2026-01-02".into();
+        second_line.bbox = [2.0, 20.0, 80.0, 30.0];
+        first.lines.push(second_line);
+        let mut second = sample();
+        second.number = 2;
+        second.lines[0].id = "p2-l1".into();
+        let output: Correction = serde_json::from_value(json!({"pages":[
+            {"number":2,"lines":[{"id":"p2-l1","text":"EUR 456"}]},
+            {"number":1,"lines":[
+                {"id":"p1-l2","text":"Date 2026-02-01"},
+                {"id":"p1-l1","text":"EUR 789"}
+            ]}
+        ]}))
+        .unwrap();
+        validate_correction(&output, &[&first, &second]).unwrap();
+        let corrected = realign_correction(output, &[&first, &second]).unwrap();
+        assert_eq!(corrected[0].number, 1);
+        assert_eq!(corrected[1].number, 2);
+        assert_eq!(corrected[0].lines[0].text, "EUR 789");
+        assert_eq!(corrected[0].lines[1].text, "Date 2026-02-01");
+        assert_eq!(corrected[1].lines[0].text, "EUR 456");
+        for (old, new) in [&first, &second].into_iter().zip(&corrected) {
+            assert_eq!(old.width, new.width);
+            assert_eq!(old.height, new.height);
+            assert_eq!(old.original_text, new.original_text);
+            for (old, new) in old.lines.iter().zip(&new.lines) {
+                assert_eq!(old.id, new.id);
+                assert_eq!(old.bbox, new.bbox);
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_missing_added_and_unknown_identities_are_rejected() {
+        let mut first = sample();
+        let mut line = first.lines[0].clone();
+        line.id = "p1-l2".into();
+        first.lines.push(line);
+        let mut second = sample();
+        second.number = 2;
+        second.lines[0].id = "p2-l1".into();
+        let valid = json!({"pages":[
+            {"number":1,"lines":[{"id":"p1-l1","text":"789"},{"id":"p1-l2","text":"456"}]},
+            {"number":2,"lines":[{"id":"p2-l1","text":"321"}]}
+        ]});
+        for case in 0..8 {
+            let mut value = valid.clone();
+            match case {
+                0 => value["pages"][1] = value["pages"][0].clone(),
+                1 => {
+                    value["pages"].as_array_mut().unwrap().pop();
+                }
+                2 => value["pages"][1]["number"] = json!(99),
+                3 => value["pages"][0]["lines"][1]["id"] = json!("p1-l1"),
+                4 => {
+                    value["pages"][0]["lines"].as_array_mut().unwrap().pop();
+                }
+                5 => value["pages"][0]["lines"][1]["id"] = json!("unknown"),
+                6 => value["pages"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(valid["pages"][1].clone()),
+                7 => value["pages"][0]["lines"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"id":"added","text":"extra"})),
+                _ => unreachable!(),
+            }
+            let output: Correction = serde_json::from_value(value).unwrap();
+            assert!(
+                validate_correction(&output, &[&first, &second]).is_err(),
+                "case {case}"
+            );
+        }
+        // Even plausible geometry from the model is forbidden by the wire type.
+        let mut value = valid;
+        value["pages"][0]["lines"][0]["bbox"] = json!([0, 0, 10, 10]);
+        assert!(serde_json::from_value::<Correction>(value).is_err());
+    }
+
+    #[test]
+    fn dense_multipage_correction_covers_every_complete_line_in_bounded_batches() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.ollama.base_url = "http://127.0.0.1:1".into();
+        config.ollama.analysis_model = "test".into();
+        config.ollama.retries = 0;
+        let mut client = Ollama::new(&config, root.path()).unwrap();
+        let pages: Vec<_> = (1..=3)
+            .map(|number| {
+                let mut page = sample();
+                page.number = number;
+                page.original_text =
+                    "Ältere optionale Quelle 123 mit langen Zeilen.\n".repeat(1500);
+                page.lines = (1..=73)
+                    .map(|index| OcrLine {
+                        id: format!("p{number}-l{index}"),
+                        text: format!(
+                            "Complete OCR line {index} EUR 123 {}",
+                            "ä evidence ".repeat(30)
+                        ),
+                        bbox: [1.0, 1.0, 90.0, 10.0],
+                    })
+                    .collect();
+                page
+            })
+            .collect();
+        let prompt = client
+            .prompt("correction.txt", DEFAULT_CORRECTION_PROMPT)
+            .unwrap();
+        let budget = client.budget(&prompt).unwrap();
+        let mut responses = Vec::new();
+        for page in &pages {
+            let batches = pack_values(
+                page.lines
+                    .iter()
+                    .map(|line| json!({"id":line.id,"text":line.text}))
+                    .collect(),
+                budget.saturating_sub(256) / 2,
+                24,
+            )
+            .unwrap();
+            assert!(batches.len() >= 4);
+            for batch in batches {
+                let changed: Vec<_> = batch
+                    .into_iter()
+                    .rev()
+                    .map(|line| {
+                        json!({
+                            "id":line["id"],
+                            "text":line["text"].as_str().unwrap().replace("EUR 123", "EUR 789")
+                        })
+                    })
+                    .collect();
+                responses.push(
+                    json!({"done":true,"message":{"content":json!({
+                    "pages":[{"number":page.number,"lines":changed}]
+                }).to_string()}})
+                    .to_string(),
+                );
+            }
+        }
+        let (url, handle, requests) = recording_server(responses);
+        client.base_url = Url::parse(&url).unwrap();
+        let corrected = client.correct(&pages).unwrap();
+        handle.join().unwrap();
+        let mut coverage = HashSet::new();
+        for request in requests.lock().unwrap().iter() {
+            let body = &request["body"];
+            let input: Value =
+                serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert!(serde_json::to_vec(&input).unwrap().len() <= budget);
+            let page = &input["pages"][0];
+            assert!(
+                page["original_text_scope"]
+                    .as_str()
+                    .unwrap()
+                    .contains("omitted")
+            );
+            let lines = page["lines"].as_array().unwrap();
+            assert!(lines.len() <= 24);
+            let schema = &body["format"]["properties"]["pages"];
+            assert_eq!(schema["minItems"], 1);
+            assert_eq!(schema["maxItems"], 1);
+            assert_eq!(
+                schema["items"]["properties"]["number"]["enum"],
+                json!([page["number"]])
+            );
+            let line_schema = &schema["items"]["properties"]["lines"];
+            assert_eq!(line_schema["minItems"], lines.len());
+            assert_eq!(line_schema["maxItems"], lines.len());
+            assert_eq!(
+                line_schema["items"]["properties"]["id"]["enum"],
+                json!(lines.iter().map(|line| &line["id"]).collect::<Vec<_>>())
+            );
+            for line in lines {
+                let id = line["id"].as_str().unwrap();
+                assert!(coverage.insert(id.to_owned()));
+                let original = pages
+                    .iter()
+                    .flat_map(|page| &page.lines)
+                    .find(|line| line.id == id)
+                    .unwrap();
+                assert_eq!(line["text"], original.text);
+            }
+        }
+        assert_eq!(coverage.len(), 3 * 73);
+        for (old, new) in pages.iter().zip(&corrected) {
+            assert_eq!(new.number, old.number);
+            assert_eq!(new.original_text, old.original_text);
+            for (old, new) in old.lines.iter().zip(&new.lines) {
+                assert_eq!(new.id, old.id);
+                assert_eq!(new.bbox, old.bbox);
+                assert_eq!(new.text, old.text.replace("EUR 123", "EUR 789"));
+            }
+        }
+    }
+
+    #[test]
+    fn vision_reuses_same_page_png_across_line_batches() {
+        let mut page = sample();
+        page.number = 7;
+        page.lines = (1..=49)
+            .map(|index| OcrLine {
+                id: format!("p7-l{index}"),
+                text: "EUR 123".into(),
+                bbox: [1.0, 1.0, 90.0, 10.0],
+            })
+            .collect();
+        let responses = page
+            .lines
+            .chunks(24)
+            .map(|batch| {
+                let lines: Vec<_> = batch
+                    .iter()
+                    .rev()
+                    .map(|line| json!({"id":line.id,"text":"EUR 789"}))
+                    .collect();
+                json!({"done":true,"message":{"content":json!({
+                "pages":[{"number":7,"lines":lines}]
+            }).to_string()}})
+                .to_string()
+            })
+            .collect();
+        let (url, handle, requests) = recording_server(responses);
+        let root = tempfile::tempdir().unwrap();
+        let client = chat_client(root.path(), &url);
+        let png = synthetic_png();
+        let corrected = client.correct_with_image(&page, &png).unwrap();
+        handle.join().unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for request in requests.iter() {
+            let image = request["body"]["messages"][1]["images"][0]
+                .as_str()
+                .unwrap();
+            assert_eq!(STANDARD.decode(image).unwrap(), png);
+        }
+        assert_eq!(corrected.lines.len(), 49);
+        for (old, new) in page.lines.iter().zip(&corrected.lines) {
+            assert_eq!(new.id, old.id);
+            assert_eq!(new.bbox, old.bbox);
+            assert_eq!(new.text, "EUR 789");
+        }
+    }
+
+    #[test]
+    fn failed_later_batch_returns_error_instead_of_partial_correction() {
+        let mut page = sample();
+        page.lines = (1..=49)
+            .map(|index| OcrLine {
+                id: format!("p1-l{index}"),
+                text: "EUR 123".into(),
+                bbox: [1.0, 1.0, 90.0, 10.0],
+            })
+            .collect();
+        let first: Vec<_> = page.lines[..24]
+            .iter()
+            .map(|line| json!({"id":line.id,"text":"EUR 789"}))
+            .collect();
+        let (url, handle, requests) = recording_server(vec![
+            json!({"done":true,"message":{"content":json!({
+                "pages":[{"number":1,"lines":first}]
+            }).to_string()}})
+            .to_string(),
+            json!({"done":true,"message":{"content":"{\"pages\":[]}"}}).to_string(),
+        ]);
+        let root = tempfile::tempdir().unwrap();
+        let error = chat_client(root.path(), &url)
+            .correct(std::slice::from_ref(&page))
+            .unwrap_err();
+        assert!(error.to_string().contains("omitted"));
+        assert!(page.lines.iter().all(|line| line.text == "EUR 123"));
+        handle.join().unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn correction_parser_errors_never_expose_model_authored_fields() {
+        let private = "PRIVATE_OCR_NEVER_LOG";
+        let response = json!({"done":true,"message":{"content":json!({
+            "pages":[], private:"secret document text"
+        }).to_string()}})
+        .to_string();
+        let (url, handle) = server(vec![response]);
+        let root = tempfile::tempdir().unwrap();
+        let error = chat_client(root.path(), &url)
+            .correct(&[sample()])
+            .unwrap_err();
+        assert!(!format!("{error:#}").contains(private));
+        assert!(!format!("{error:?}").contains("secret document text"));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_ocr_line_is_not_silently_truncated_or_sent_partially() {
+        let root = tempfile::tempdir().unwrap();
+        let client = chat_client(root.path(), "http://127.0.0.1:1");
+        let mut page = sample();
+        page.lines[0].text = "ä".repeat(30000);
+        let error = client.correct(&[page]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no input was silently truncated")
+        );
+        assert!(!error.to_string().contains("connection"));
+    }
+
+    #[test]
+    fn empty_page_still_requires_exact_page_coverage() {
+        let mut page = sample();
+        page.lines.clear();
+        let response = json!({"done":true,"message":{"content":json!({
+            "pages":[{"number":1,"lines":[]}]
+        }).to_string()}})
+        .to_string();
+        let (url, handle, requests) = recording_server(vec![response]);
+        let root = tempfile::tempdir().unwrap();
+        let result = chat_client(root.path(), &url)
+            .correct(std::slice::from_ref(&page))
+            .unwrap();
+        assert_eq!(result[0].original_text, page.original_text);
+        assert!(result[0].lines.is_empty());
+        handle.join().unwrap();
+        let requests = requests.lock().unwrap();
+        let schema = &requests[0]["body"]["format"]["properties"]["pages"];
+        assert_eq!(schema["minItems"], 1);
+        assert_eq!(schema["items"]["properties"]["lines"]["maxItems"], 0);
     }
 
     #[test]

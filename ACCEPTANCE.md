@@ -10,7 +10,7 @@ directories. No development test processes the user's real scan inbox/archive.
 | Stable IDs, restart state, operation journal | `model.rs`, `store.rs`, `filing.rs` | SQLite reopen, stage reuse, finalized/ambiguous recovery, no-clobber undo |
 | Existing/new inbox PDFs, settling, reconciliation, pause | `engine.rs`, native `notify` watcher | Incomplete arrivals, duplicate events, same-second changes, external rename, restart tests |
 | PDF admission and fresh OCR | `pdf.rs`, `resources/pdf_worker.py` | Real bundled Tesseract OCR ignores faulty old invisible layer |
-| Aggressive correction and page/line coverage | `llm.rs`, correction prompt | Numeric changes accepted; missing/reordered/partial data rejected; retry tests |
+| Aggressive correction and page/line coverage | `llm.rs`, `correction.rs`, correction prompt | Numeric changes and harmless ID reordering accepted; unknown/duplicate/missing data rejected; complete fresh-OCR fallback continues processing without PDF rewrite |
 | Optional image evidence | Ollama `/api/show`, `/api/chat` images | Mocked vision capability and page-3/page-7 geometry/ID preservation |
 | Authoritative embedded text replacement | Conservative PyMuPDF scan-only backend | Real rewritten extraction and rendered-image equality; unsupported/signed/rotated PDFs retained |
 | Metadata, dates, alternatives, long documents | Typed Ollama schemas and editable prompts | Mocked JSON, unavailable facts/date validation, full multi-batch aggregation |
@@ -37,6 +37,9 @@ directories. No development test processes the user's real scan inbox/archive.
   Original bytes remain intact when validation fails. No silent rasterization.
 - LLM text, including numbers, is not guaranteed accurate. Image evidence does not
   change that limitation; the visible scan remains authoritative.
+- Unverified correction is never silently accepted. A persisted amber warning
+  identifies fresh-OCR fallback pages. Optional text-layer replacement is skipped
+  when any page uses correction fallback, while analysis and approved filing proceed.
 - Directory indexes are refreshed with bounded-root rebuilds on configuration,
   manual request and the configured interval, not a fully incremental archive
   database. Archive files are never used for classification.

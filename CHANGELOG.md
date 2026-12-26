@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.1 — Non-blocking, verified OCR correction
+
+- Align valid correction responses by stable IDs rather than response order.
+- Split dense pages into bounded complete-line batches with exact-ID schemas.
+- Discard invalid/incomplete corrections and continue using complete fresh OCR.
+- Preserve successful page corrections when another page needs fresh-OCR fallback.
+- Persist amber processing warnings separately from actual fatal errors.
+- Never replace a PDF text layer after correction fallback; unsafe optional PDF
+  rewriting no longer prevents naming/classification/manual filing.
+- Add per-document fresh-OCR recovery and retry-correction actions.
+- Requeue legacy jobs blocked by correction-ID errors, reusing cached OCR.
+
 ## 0.2.0 — Persistent document knowledge
 
 - Document context menus in inbox and history, including missing PDFs.

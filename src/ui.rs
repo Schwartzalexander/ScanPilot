@@ -2,7 +2,7 @@
 use crate::{
     config::Config,
     engine::{Command, EngineHandle, Event},
-    model::{ChatMessage, Destination, Document, DocumentValue, Operation},
+    model::{ChatMessage, CorrectionState, Destination, Document, DocumentValue, Operation},
     platform::{TrayCommand, TrayHandle},
 };
 use anyhow::Result;
@@ -133,6 +133,80 @@ fn stored_summary(doc: &Document) -> String {
         .filter(|text| !text.trim().is_empty())
         .unwrap_or("Keine gespeicherte Zusammenfassung vorhanden.")
         .to_owned()
+}
+
+const PROCESSING_WARNING_COLOR: egui::Color32 = egui::Color32::from_rgb(230, 170, 45);
+const FRESH_OCR_TOOLTIP: &str = "Fresh OCR was used instead of LLM correction for the listed pages. Review the scan before filing. The original PDF text layer was not replaced.";
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProcessingNotice {
+    text: String,
+    fatal: bool,
+}
+
+impl ProcessingNotice {
+    fn color(&self) -> egui::Color32 {
+        if self.fatal {
+            egui::Color32::LIGHT_RED
+        } else {
+            PROCESSING_WARNING_COLOR
+        }
+    }
+}
+
+/// Read saved processing outcomes without opening the PDF or suppressing fatal errors.
+fn processing_notices(doc: &Document) -> Vec<ProcessingNotice> {
+    let mut notices: Vec<_> = doc
+        .processing_warnings
+        .iter()
+        .map(|warning| ProcessingNotice {
+            text: warning.clone(),
+            fatal: false,
+        })
+        .collect();
+    if doc.correction_state == CorrectionState::Fallback {
+        let pages = doc
+            .correction_fallback_pages
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        notices.push(ProcessingNotice {
+            text: if pages.is_empty() {
+                "Fresh OCR used instead of LLM correction.".into()
+            } else {
+                format!("Fresh OCR used on pages: {pages}.")
+            },
+            fatal: false,
+        });
+    }
+    if doc.text_layer_rewrite_skipped {
+        notices.push(ProcessingNotice {
+            text: "Original PDF text layer retained — text-layer replacement skipped.".into(),
+            fatal: false,
+        });
+    }
+    if let Some(error) = &doc.error {
+        notices.push(ProcessingNotice {
+            text: error.clone(),
+            fatal: true,
+        });
+    }
+    notices
+}
+
+fn show_processing_notices(ui: &mut egui::Ui, doc: &Document) {
+    for notice in processing_notices(doc) {
+        ui.colored_label(notice.color(), &notice.text);
+    }
+}
+
+fn can_use_fresh_ocr(doc: &Document) -> bool {
+    !doc.pages.is_empty()
+}
+
+fn can_file(doc: &Document) -> bool {
+    matches!(doc.status.as_str(), "ready_to_file" | "duplicate")
 }
 
 fn value_copy_entry(value: &DocumentValue) -> (String, &str) {
@@ -1003,9 +1077,11 @@ impl App {
                         })
                         .response
                         .context_menu(|ui| self.document_menu(ui, &doc));
-                        if let Some(error) = &doc.error {
-                            ui.colored_label(egui::Color32::LIGHT_RED, error);
+                        if doc.correction_state == CorrectionState::Fallback {
+                            ui.colored_label(PROCESSING_WARNING_COLOR, "Fresh OCR used")
+                                .on_hover_text(FRESH_OCR_TOOLTIP);
                         }
+                        show_processing_notices(ui, &doc);
                         if !doc.duplicate_paths.is_empty() {
                             ui.colored_label(
                                 egui::Color32::YELLOW,
@@ -1033,8 +1109,14 @@ impl App {
             ui.label(format!("Original: {}", doc.original_name));
             ui.label(format!("Current: {}", doc.path));
             ui.label(format!("Status: {} · Attempts: {}", doc.status, doc.attempts));
+            ui.label(format!("OCR correction: {}", match doc.correction_state {
+                CorrectionState::Pending => "Pending",
+                CorrectionState::Completed => "Completed",
+                CorrectionState::Fallback => "Fresh OCR used",
+                CorrectionState::Disabled => "Disabled",
+            })).on_hover_text(if doc.correction_state == CorrectionState::Fallback { FRESH_OCR_TOOLTIP } else { "Saved OCR correction outcome." });
             self.document_actions(ui, &doc);
-            if let Some(error) = &doc.error { ui.colored_label(egui::Color32::LIGHT_RED, error); }
+            show_processing_notices(ui, &doc);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Open PDF").clicked() { Self::open(&doc.path); }
                 if ui.button("Open containing folder").clicked()
@@ -1043,7 +1125,12 @@ impl App {
                 }
                 if !test {
                     if ui.button("Retry").clicked() { self.send(Command::Retry(doc.id.clone())); }
-                    if ui.button("Reanalyze").clicked() { self.send(Command::Reanalyze(doc.id.clone())); }
+                    if ui.add_enabled(!self.exit_started, egui::Button::new("Retry OCR correction"))
+                        .on_hover_text("Retry OCR correction and analysis using the saved OCR.")
+                        .clicked() { self.send(Command::Reanalyze(doc.id.clone())); }
+                    if ui.add_enabled(!self.exit_started && can_use_fresh_ocr(&doc), egui::Button::new("Continue with fresh OCR"))
+                        .on_hover_text("Use saved fresh OCR without LLM correction. Keep the original PDF text layer.")
+                        .clicked() { self.send(Command::UseFreshOcr(doc.id.clone())); }
                 }
             });
             ui.separator();
@@ -1085,7 +1172,7 @@ impl App {
                 }
                 let approved = choice.approve_new;
                 if ui.button("Open destination").clicked() { Self::open(&destination.path); }
-                if !test && ui.add_enabled(!new || approved, egui::Button::new("Preview filing…")).clicked() {
+                if !test && ui.add_enabled(can_file(&doc) && (!new || approved), egui::Button::new("Preview filing…")).clicked() {
                     self.plan = vec![Plan { id: doc.id.clone(), source: doc.path.clone(),
                         name: Path::new(&doc.path).file_name().unwrap_or_default().to_string_lossy().into(),
                         destination: Some(destination), approve_new: approved }];
@@ -1135,7 +1222,13 @@ impl App {
                             readonly_text(ui, &page.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n"));
                         }
                         if let Some(page) = doc.corrected_pages.get(index) {
-                            ui.label("LLM-corrected text (not visually verified)");
+                            ui.label(if doc.correction_fallback_pages.contains(&page.number) {
+                                "Fresh OCR fallback (not LLM-corrected)"
+                            } else if doc.correction_state == CorrectionState::Disabled {
+                                "Fresh OCR (correction disabled)"
+                            } else {
+                                "LLM-corrected text (not visually verified)"
+                            });
                             readonly_text(ui, &page.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n"));
                         }
                     });
@@ -1227,7 +1320,7 @@ impl App {
         let documents: Vec<_> = self
             .documents
             .iter()
-            .filter(|doc| self.selected.contains(&doc.id))
+            .filter(|doc| self.selected.contains(&doc.id) && (!filing || can_file(doc)))
             .cloned()
             .collect();
         for doc in documents {
@@ -2146,6 +2239,77 @@ fn save_diagnostic_screenshot(path: &Path, image: &egui::ColorImage) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processing_warnings_are_amber_and_do_not_hide_fatal_errors() {
+        let mut document = Document::new(Path::new("fixture.pdf"), "fixture".into());
+        document.correction_state = CorrectionState::Fallback;
+        document.correction_fallback_pages = vec![1, 3];
+        document.processing_warnings = vec!["Correction rejected; fresh OCR used.".into()];
+        document.text_layer_rewrite_skipped = true;
+        let notices = processing_notices(&document);
+        assert_eq!(notices.len(), 3);
+        assert!(notices.iter().all(|notice| !notice.fatal));
+        assert!(
+            notices
+                .iter()
+                .all(|notice| notice.color() == PROCESSING_WARNING_COLOR)
+        );
+        document.error = Some("Cannot move PDF: access denied.".into());
+        let notices = processing_notices(&document);
+        assert_eq!(notices.len(), 4);
+        let fatal = notices.last().unwrap();
+        assert!(fatal.fatal);
+        assert_eq!(fatal.color(), egui::Color32::LIGHT_RED);
+        assert_eq!(fatal.text, document.error.as_deref().unwrap());
+        assert!(!notices[0].fatal);
+    }
+
+    #[test]
+    fn fallback_details_survive_saved_document_reload_without_a_pdf() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.pdf");
+        let mut document = Document::new(&missing, "fixture".into());
+        document.correction_state = CorrectionState::Fallback;
+        document.correction_fallback_pages = vec![2, 4];
+        document.processing_warnings = vec!["Correction incomplete; fresh OCR used.".into()];
+        document.text_layer_rewrite_skipped = true;
+        let serialized = serde_json::to_string(&document).unwrap();
+        let reloaded: Document = serde_json::from_str(&serialized).unwrap();
+        assert!(!missing.exists());
+        assert_eq!(processing_notices(&document), processing_notices(&reloaded));
+        let notices = processing_notices(&reloaded);
+        assert_eq!(notices[0].text, document.processing_warnings[0]);
+        assert_eq!(notices[1].text, "Fresh OCR used on pages: 2, 4.");
+        assert_eq!(
+            notices[2].text,
+            "Original PDF text layer retained — text-layer replacement skipped."
+        );
+        // The display is based on saved fields, not file access.
+        std::fs::write(&missing, b"synthetic fixture").unwrap();
+        assert_eq!(notices, processing_notices(&reloaded));
+    }
+
+    #[test]
+    fn fresh_ocr_recovery_is_available_for_failed_documents_but_filing_stays_guarded() {
+        let mut document = Document::new(Path::new("missing.pdf"), "fixture".into());
+        document.status = "failed".into();
+        assert!(!can_use_fresh_ocr(&document));
+        document.pages.push(crate::model::OcrPage {
+            number: 1,
+            ..Default::default()
+        });
+        assert!(can_use_fresh_ocr(&document));
+        assert!(!can_file(&document));
+        document.status = "retry_pending".into();
+        assert!(can_use_fresh_ocr(&document));
+        assert!(!can_file(&document));
+        document.correction_state = CorrectionState::Fallback;
+        document.status = "ready_to_file".into();
+        assert!(can_file(&document));
+        document.status = "duplicate".into();
+        assert!(can_file(&document));
+    }
 
     #[test]
     fn document_window_launch_requests_are_explicit_and_require_saved_ids() {

@@ -2,7 +2,7 @@ use crate::{
     config::Config,
     filing, index,
     llm::{LlmBackend, Ollama},
-    model::{ChatMessage, Destination, Document, Operation},
+    model::{ChatMessage, CorrectionState, Destination, Document, Operation},
     naming,
     pdf::{PdfBackend, PortablePdf},
     store::Store,
@@ -30,6 +30,7 @@ pub enum Command {
     Refresh,
     Retry(String),
     Reanalyze(String),
+    UseFreshOcr(String),
     Rename {
         id: String,
         name: String,
@@ -238,14 +239,6 @@ struct Worker {
 struct CancellationBridge {
     done: Sender<()>,
     thread: Option<std::thread::JoinHandle<()>>,
-}
-
-struct TemporaryPreview(PathBuf);
-
-impl Drop for TemporaryPreview {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
 }
 
 impl CancellationBridge {
@@ -736,61 +729,36 @@ impl Worker {
         self.check_cancel()?;
         if self.config.ocr.llm_correction && doc.corrected_pages.is_empty() {
             self.transition(doc, "correcting", test)?;
-            let corrected_pages = if self.config.ocr.use_vision_when_available
-                && llm.supports_vision()?
-            {
-                self.status("OCR correction uses rendered page-image evidence. Model interpretations, including numbers, still require review.");
-                let workspace = self.app_dir.join("work");
-                std::fs::create_dir_all(&workspace)?;
-                index::canonical_directory(&workspace)?;
-                let mut corrected = Vec::with_capacity(doc.pages.len());
-                for page in &doc.pages {
+            let result = crate::correction::correct_document(
+                &doc.pages,
+                &self.config,
+                pdf,
+                llm,
+                &path,
+                &self.app_dir,
+                || {
                     self.check_cancel()?;
-                    let preview = TemporaryPreview(
-                        workspace.join(format!(".scanpilot-vision-{}.png", uuid::Uuid::new_v4())),
-                    );
-                    // Reserve the random name without replacing any existing file.
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&preview.0)?;
-                    pdf.preview(&path, page.number, 1.5, &preview.0)?;
-                    self.check_source(doc)?;
-                    ensure!(
-                        std::fs::metadata(&preview.0)?.len() <= 16 * 1024 * 1024,
-                        "Rendered page image exceeds the 16 MiB correction limit"
-                    );
-                    let png = std::fs::read(&preview.0)?;
-                    corrected.push(llm.correct_with_image(page, &png)?);
-                    self.check_source(doc)?;
-                    // Only one rendered image is retained at a time; Drop cleans
-                    // up on success, cancellation, and every error path.
-                }
-                corrected
-            } else {
-                self.status("OCR correction uses text evidence only; no page-image verification is claimed.");
-                llm.correct(&doc.pages)?
-            };
+                    self.check_source(doc)
+                },
+            )?;
             self.check_source(doc)?;
-            crate::pdf::validate_pages(&corrected_pages)?;
-            ensure!(
-                corrected_pages.len() == doc.pages.len()
-                    && corrected_pages.iter().zip(&doc.pages).all(
-                        |(corrected, original)| corrected.number == original.number
-                            && corrected.lines.len() == original.lines.len()
-                            && corrected
-                                .lines
-                                .iter()
-                                .zip(&original.lines)
-                                .all(|(a, b)| a.id == b.id)
-                    ),
-                "Corrected OCR does not cover every original page and line"
-            );
-            doc.corrected_pages = corrected_pages;
+            doc.corrected_pages = result.pages;
+            doc.correction_state = result.state;
+            doc.correction_fallback_pages = result.fallback_pages;
+            for warning in result.warnings {
+                add_warning(doc, warning);
+            }
             populate_profile(doc);
             if !test {
                 self.store.save(doc)?;
             }
+        } else if self.config.ocr.llm_correction {
+            crate::correction::validate_coverage(&doc.pages, &doc.corrected_pages)?;
+            if doc.correction_state == CorrectionState::Pending {
+                doc.correction_state = CorrectionState::Completed;
+            }
+        } else {
+            doc.correction_state = CorrectionState::Disabled;
         }
         self.check_cancel()?;
         let pages = if self.config.ocr.llm_correction {
@@ -814,7 +782,16 @@ impl Worker {
             }
         }
         self.check_cancel()?;
-        if self.config.ocr.replace_pdf_text_layer && !test && doc.original_hash == doc.current_hash
+        if self.config.ocr.replace_pdf_text_layer
+            && doc.correction_state == CorrectionState::Fallback
+        {
+            doc.text_layer_rewrite_skipped = true;
+            add_warning(doc,"PDF text-layer replacement was skipped because AI correction could not be verified. The original PDF content is retained.".into());
+        }
+        if self.config.ocr.replace_pdf_text_layer
+            && !test
+            && doc.original_hash == doc.current_hash
+            && !doc.text_layer_rewrite_skipped
         {
             self.check_source(doc)?;
             self.transition(doc, "rewriting", test)?;
@@ -823,8 +800,20 @@ impl Worker {
             } else {
                 &doc.pages
             };
-            pdf.rewrite(&path, corrected, &self.config)?;
-            doc.current_hash = filing::hash_file(&path)?;
+            match pdf.rewrite(&path, corrected, &self.config) {
+                Ok(()) => doc.current_hash = filing::hash_file(&path)?,
+                Err(error) => {
+                    self.check_cancel()?;
+                    self.check_source(doc)?;
+                    doc.text_layer_rewrite_skipped = true;
+                    add_warning(
+                        doc,
+                        format!(
+                            "PDF text-layer replacement was not safe or available and was skipped: {error}. Original PDF content retained; analysis and filing remain available."
+                        ),
+                    );
+                }
+            }
             self.store.save(doc)?;
         }
         if !test {
@@ -956,7 +945,25 @@ impl Worker {
                 .metadata
                 .as_ref()
                 .is_some_and(|m| m.summary.trim().is_empty() && !m.description.trim().is_empty());
-            if document.values_version < crate::values::VERSION || missing_summary {
+            let repair = recoverable_correction_failure(&document);
+            let legacy_completed = document.correction_state == CorrectionState::Pending
+                && !document.corrected_pages.is_empty()
+                && crate::correction::validate_coverage(&document.pages, &document.corrected_pages)
+                    .is_ok();
+            if document.values_version < crate::values::VERSION
+                || missing_summary
+                || repair
+                || legacy_completed
+            {
+                if legacy_completed {
+                    document.correction_state = CorrectionState::Completed;
+                }
+                if repair {
+                    document.status = "queued".into();
+                    document.error = None;
+                    document.attempts = 0;
+                    document.retry_after = 0;
+                }
                 populate_profile(&mut document);
                 self.store.save(&document)?;
             }
@@ -1152,6 +1159,10 @@ impl Worker {
                 self.ensure_no_pending_operations(&doc.id)?;
                 // Preserve OCR; explicit reanalysis discards only model-derived stages.
                 doc.corrected_pages.clear();
+                doc.correction_state = CorrectionState::Pending;
+                doc.correction_fallback_pages.clear();
+                doc.processing_warnings.clear();
+                doc.text_layer_rewrite_skipped = false;
                 doc.metadata = None;
                 doc.names.clear();
                 doc.destinations.clear();
@@ -1159,6 +1170,28 @@ impl Worker {
                 doc.error = None;
                 doc.attempts = 0;
                 doc.retry_after = 0;
+                self.store.save(&doc)?;
+            }
+            Command::UseFreshOcr(id) => {
+                let mut doc = self.find(&id)?;
+                self.ensure_inbox_document(&doc)?;
+                self.ensure_no_pending_operations(&doc.id)?;
+                self.check_source(&doc)?;
+                crate::pdf::validate_pages(&doc.pages)?;
+                doc.corrected_pages = doc.pages.clone();
+                doc.correction_state = CorrectionState::Fallback;
+                doc.correction_fallback_pages = doc.pages.iter().map(|p| p.number).collect();
+                doc.processing_warnings.clear();
+                add_warning(&mut doc,"Fresh OCR was explicitly selected. AI correction is skipped for this document; its PDF text layer will not be replaced.".into());
+                doc.text_layer_rewrite_skipped = true;
+                doc.metadata = None;
+                doc.names.clear();
+                doc.destinations.clear();
+                doc.status = "queued".into();
+                doc.error = None;
+                doc.attempts = 0;
+                doc.retry_after = 0;
+                populate_profile(&mut doc);
                 self.store.save(&doc)?;
             }
             Command::Rename { id, name } => {
@@ -1424,6 +1457,26 @@ impl Worker {
     }
 }
 
+fn add_warning(document: &mut Document, warning: String) {
+    if !document.processing_warnings.contains(&warning) && document.processing_warnings.len() < 64 {
+        document.processing_warnings.push(warning);
+    }
+}
+
+fn recoverable_correction_failure(document: &Document) -> bool {
+    if !["failed", "retry_pending"].contains(&document.status.as_str())
+        || document.pages.is_empty()
+        || !document.corrected_pages.is_empty()
+    {
+        return false;
+    }
+    let error = document.error.as_deref().unwrap_or("").to_lowercase();
+    error.contains("correction omitted")
+        || error.contains("page/line ids")
+        || error.contains("corrected ocr")
+        || error.contains("correction failed")
+}
+
 fn populate_profile(document: &mut Document) {
     if let Some(metadata) = document.metadata.as_mut()
         && metadata.summary.trim().is_empty()
@@ -1488,6 +1541,7 @@ mod tests {
         mutate_during_ocr: bool,
         previews: AtomicUsize,
         render_preview: bool,
+        fail_rewrite: bool,
     }
     impl MockPdf {
         fn new() -> Self {
@@ -1497,6 +1551,7 @@ mod tests {
                 mutate_during_ocr: false,
                 previews: AtomicUsize::new(0),
                 render_preview: false,
+                fail_rewrite: false,
             }
         }
     }
@@ -1517,6 +1572,10 @@ mod tests {
         }
         fn rewrite(&self, path: &Path, _: &[OcrPage], _: &Config) -> Result<()> {
             self.rewrites.fetch_add(1, Ordering::SeqCst);
+            ensure!(
+                !self.fail_rewrite,
+                "Mock PDF cannot safely replace its text layer"
+            );
             fs::write(path, pdf_bytes('R'))?;
             Ok(())
         }
@@ -1531,6 +1590,11 @@ mod tests {
         vision: bool,
         image_calls: AtomicUsize,
         fail_image: bool,
+        fail_correction: bool,
+        malformed_correction: bool,
+        fail_image_page: Option<usize>,
+        mutate_image_source: Option<PathBuf>,
+        image_numeric_change: bool,
     }
     impl MockLlm {
         fn new() -> Self {
@@ -1543,6 +1607,11 @@ mod tests {
                 vision: false,
                 image_calls: AtomicUsize::new(0),
                 fail_image: false,
+                fail_correction: false,
+                malformed_correction: false,
+                fail_image_page: None,
+                mutate_image_source: None,
+                image_numeric_change: false,
             }
         }
     }
@@ -1552,19 +1621,38 @@ mod tests {
         }
         fn correct_with_image(&self, page: &OcrPage, png: &[u8]) -> Result<OcrPage> {
             self.image_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(path) = &self.mutate_image_source {
+                fs::write(path, pdf_bytes('B'))?;
+            }
             ensure!(!self.fail_image, "Mock image correction failed");
+            ensure!(
+                self.fail_image_page != Some(page.number),
+                "Mock incomplete correction page"
+            );
             ensure!(
                 png.starts_with(b"\x89PNG\r\n\x1a\n"),
                 "Missing rendered evidence"
             );
-            Ok(page.clone())
+            let mut corrected = page.clone();
+            if self.image_numeric_change && !corrected.lines.is_empty() {
+                corrected.lines[0].text = corrected.lines[0].text.replace("123", "789");
+            }
+            Ok(corrected)
         }
         fn models(&self) -> Result<Vec<String>> {
             Ok(vec!["mock".into()])
         }
         fn correct(&self, pages: &[OcrPage]) -> Result<Vec<OcrPage>> {
             self.corrections.fetch_add(1, Ordering::SeqCst);
-            Ok(pages.to_vec())
+            ensure!(
+                !self.fail_correction,
+                "Correction omitted, added, or reordered page/line IDs"
+            );
+            let mut corrected = pages.to_vec();
+            if self.malformed_correction {
+                corrected[0].lines.clear();
+            }
+            Ok(corrected)
         }
         fn analyze(&self, _: &[OcrPage]) -> Result<Metadata> {
             self.analyses.fetch_add(1, Ordering::SeqCst);
@@ -1987,17 +2075,193 @@ mod tests {
         document.corrected_pages.clear();
         worker.store.save(&document)?;
         llm.fail_image = true;
+        worker.process_with_backends(&mut document, false, &pdf, &llm)?;
+        assert_eq!(document.correction_state, CorrectionState::Fallback);
+        assert_eq!(document.correction_fallback_pages, vec![1, 2]);
+        assert_eq!(
+            document.corrected_pages.len(),
+            2,
+            "Complete fresh pages replace failed model output"
+        );
+        assert_eq!(
+            worker.find(&document.id)?.correction_state,
+            CorrectionState::Fallback
+        );
+        assert_eq!(document.status, "ready_to_file");
+        assert_eq!(fs::read_dir(worker.app_dir.join("work"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_correction_uses_complete_fresh_ocr_and_never_rewrites_the_pdf() -> Result<()> {
+        for malformed in [false, true] {
+            let (_temporary, mut worker) = worker()?;
+            worker.config.ocr.replace_pdf_text_layer = true;
+            let path = worker.config.inbox.path.join("scan.pdf");
+            fs::write(&path, pdf_bytes('A'))?;
+            discover(&mut worker)?;
+            let mut document = worker.store.documents()?.remove(0);
+            let original = document.current_hash.clone();
+            let pdf = MockPdf::new();
+            let mut llm = MockLlm::new();
+            llm.fail_correction = !malformed;
+            llm.malformed_correction = malformed;
+            worker.process_with_backends(&mut document, false, &pdf, &llm)?;
+            assert_eq!(document.status, "ready_to_file");
+            assert!(document.error.is_none());
+            assert_eq!(document.correction_state, CorrectionState::Fallback);
+            assert_eq!(document.correction_fallback_pages, vec![1]);
+            assert_eq!(
+                document.corrected_pages[0].lines[0].text,
+                page().lines[0].text
+            );
+            assert!(document.text_layer_rewrite_skipped);
+            assert!(!document.processing_warnings.is_empty());
+            assert_eq!(pdf.rewrites.load(Ordering::SeqCst), 0);
+            assert_eq!(filing::hash_file(Path::new(&document.path))?, original);
+            let cached = Store::open(&worker.app_dir.join("state.db"))?
+                .document(&document.id)?
+                .unwrap();
+            assert_eq!(cached.correction_state, CorrectionState::Fallback);
+            worker.process_with_backends(&mut document, false, &pdf, &llm)?;
+            assert_eq!(
+                llm.corrections.load(Ordering::SeqCst),
+                1,
+                "Retry reuses completed fallback, never loops on correction"
+            );
+            let directory = &worker.directories[0];
+            worker.command(Command::File {
+                id: document.id.clone(),
+                destination: Destination {
+                    directory_id: directory.id.clone(),
+                    path: directory.path.to_string_lossy().into(),
+                    reason: "Explicit test approval".into(),
+                    new_components: vec![],
+                },
+                approve_new: false,
+            })?;
+            assert_eq!(worker.find(&document.id)?.status, "filed");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_vision_page_preserves_other_verified_corrections_and_every_source_line() -> Result<()>
+    {
+        let (_temporary, mut worker) = worker()?;
+        worker.config.ocr.use_vision_when_available = true;
+        worker.config.ocr.replace_pdf_text_layer = true;
+        let path = worker.config.inbox.path.join("scan.pdf");
+        fs::write(&path, pdf_bytes('A'))?;
+        discover(&mut worker)?;
+        let mut document = worker.store.documents()?.remove(0);
+        let mut second = page();
+        second.number = 2;
+        second.lines[0].id = "p2-l1".into();
+        document.pages = vec![page(), second];
+        let mut pdf = MockPdf::new();
+        pdf.render_preview = true;
+        let mut llm = MockLlm::new();
+        llm.vision = true;
+        llm.fail_image_page = Some(2);
+        llm.image_numeric_change = true;
+        worker.process_with_backends(&mut document, false, &pdf, &llm)?;
+        assert_eq!(document.correction_fallback_pages, vec![2]);
+        assert!(document.corrected_pages[0].lines[0].text.contains("789"));
+        assert!(document.corrected_pages[1].lines[0].text.contains("123"));
+        assert_eq!(pdf.rewrites.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read_dir(worker.app_dir.join("work"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn source_changes_and_cancellation_are_never_converted_to_ocr_fallback() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        worker.config.ocr.use_vision_when_available = true;
+        let path = worker.config.inbox.path.join("scan.pdf");
+        fs::write(&path, pdf_bytes('A'))?;
+        discover(&mut worker)?;
+        let mut document = worker.store.documents()?.remove(0);
+        document.pages = vec![page()];
+        let mut pdf = MockPdf::new();
+        pdf.render_preview = true;
+        let mut llm = MockLlm::new();
+        llm.vision = true;
+        llm.mutate_image_source = Some(path.clone());
         assert!(
             worker
                 .process_with_backends(&mut document, false, &pdf, &llm)
                 .is_err()
         );
+        assert_eq!(document.correction_state, CorrectionState::Pending);
         assert!(document.corrected_pages.is_empty());
+        assert_eq!(pdf.rewrites.load(Ordering::SeqCst), 0);
+        fs::write(&path, pdf_bytes('A'))?;
+        worker.stopped.store(true, Ordering::Release);
+        llm.mutate_image_source = None;
         assert!(
-            worker.find(&document.id)?.corrected_pages.is_empty(),
-            "Partial image corrections must not be persisted"
+            worker
+                .process_with_backends(&mut document, false, &pdf, &llm)
+                .is_err()
         );
-        assert_eq!(fs::read_dir(worker.app_dir.join("work"))?.count(), 0);
+        assert_eq!(document.correction_state, CorrectionState::Pending);
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_optional_pdf_rewrite_warns_without_blocking_analysis_or_filing() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        worker.config.ocr.replace_pdf_text_layer = true;
+        let path = worker.config.inbox.path.join("scan.pdf");
+        fs::write(&path, pdf_bytes('A'))?;
+        discover(&mut worker)?;
+        let mut document = worker.store.documents()?.remove(0);
+        let original = document.current_hash.clone();
+        let mut pdf = MockPdf::new();
+        pdf.fail_rewrite = true;
+        let llm = MockLlm::new();
+        worker.process_with_backends(&mut document, false, &pdf, &llm)?;
+        assert_eq!(document.status, "ready_to_file");
+        assert_eq!(document.correction_state, CorrectionState::Completed);
+        assert!(document.text_layer_rewrite_skipped);
+        assert_eq!(filing::hash_file(Path::new(&document.path))?, original);
+        worker.process_with_backends(&mut document, false, &pdf, &llm)?;
+        assert_eq!(pdf.rewrites.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_recovers_old_correction_errors_and_manual_fresh_ocr_is_available() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        let path = worker.config.inbox.path.join("scan.pdf");
+        fs::write(&path, pdf_bytes('A'))?;
+        discover(&mut worker)?;
+        let mut document = worker.store.documents()?.remove(0);
+        document.pages = vec![page()];
+        document.status = "failed".into();
+        document.attempts = 99;
+        document.retry_after = i64::MAX;
+        document.error = Some("Correction omitted, added, or reordered page/line IDs".into());
+        worker.store.save(&document)?;
+        worker.backfill_profiles()?;
+        document = worker.find(&document.id)?;
+        assert_eq!(document.status, "queued");
+        assert_eq!(document.attempts, 0);
+        assert_eq!(document.retry_after, 0);
+        worker.command(Command::UseFreshOcr(document.id.clone()))?;
+        document = worker.find(&document.id)?;
+        assert_eq!(document.correction_state, CorrectionState::Fallback);
+        let mut llm = MockLlm::new();
+        llm.fail_correction = true;
+        let pdf = MockPdf::new();
+        worker.process_with_backends(&mut document, false, &pdf, &llm)?;
+        assert_eq!(document.status, "ready_to_file");
+        assert_eq!(llm.corrections.load(Ordering::SeqCst), 0);
+        worker.command(Command::Reanalyze(document.id.clone()))?;
+        document = worker.find(&document.id)?;
+        assert_eq!(document.correction_state, CorrectionState::Pending);
+        assert!(document.processing_warnings.is_empty());
+        assert!(!document.text_layer_rewrite_skipped);
         Ok(())
     }
 

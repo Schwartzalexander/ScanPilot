@@ -90,27 +90,22 @@ fn run_session(args: Vec<String>, app_dir: PathBuf, config: Config) -> Result<()
         let pdf = PortablePdf::new(&app_dir);
         let pages = pdf.ocr(&path, &config)?;
         let llm = Ollama::new(&config, &app_dir)?;
-        let corrected = if config.ocr.llm_correction {
-            if config.ocr.use_vision_when_available && llm.supports_vision()? {
-                let mut corrected = Vec::with_capacity(pages.len());
-                for page in &pages {
-                    let image = app_dir
-                        .join("work")
-                        .join(format!("vision-{}.png", uuid::Uuid::new_v4()));
-                    let result = (|| -> Result<_> {
-                        pdf.preview(&path, page.number, 1.5, &image)?;
-                        llm.correct_with_image(page, &std::fs::read(&image)?)
-                    })();
-                    let _ = std::fs::remove_file(&image);
-                    corrected.push(result?);
-                }
-                corrected
-            } else {
-                llm.correct(&pages)?
-            }
-        } else {
-            pages.clone()
-        };
+        let correction = scanpilot::correction::correct_document(
+            &pages,
+            &config,
+            &pdf,
+            &llm,
+            &path,
+            &app_dir,
+            || {
+                anyhow::ensure!(
+                    filing::hash_file(&path)? == before,
+                    "Source PDF changed during the test"
+                );
+                Ok(())
+            },
+        )?;
+        let corrected = correction.pages;
         let mut metadata = llm.analyze(&corrected)?;
         if metadata.document_date.is_none() {
             metadata.document_date = scanpilot::naming::explicit_document_date(&corrected);
@@ -146,7 +141,10 @@ fn run_session(args: Vec<String>, app_dir: PathBuf, config: Config) -> Result<()
             "Test mode changed source bytes"
         );
         let values = scanpilot::values::extract(&corrected, Some(&metadata));
-        let report = serde_json::json!({"pages":pages,"corrected_pages":corrected,"metadata":metadata,"names":names,"destinations":destinations,"values":values,"input_unchanged":true});
+        let report = serde_json::json!({"pages":pages,"corrected_pages":corrected,
+            "correction_state":correction.state,"correction_fallback_pages":correction.fallback_pages,
+            "processing_warnings":correction.warnings,
+            "metadata":metadata,"names":names,"destinations":destinations,"values":values,"input_unchanged":true});
         let output = app_dir.join("test-result.json");
         std::fs::write(&output, serde_json::to_string_pretty(&report)?)?;
         println!("Test passed: {}", output.display());

@@ -4,7 +4,7 @@ from pathlib import Path
 import pymupdf
 
 
-def create(output):
+def create(output, dense=False):
     output = Path(output)
     if output.exists():
         raise FileExistsError("Refusing to overwrite an existing fixture")
@@ -25,6 +25,13 @@ def create(output):
     for text, size in lines:
         page.insert_text((55, y), text, fontsize=size)
         y += 42
+    if dense:
+        for number in range(1, 37):
+            page.insert_text(
+                (55, 418 + number * 9.5),
+                f"Testposition {number:02}: Vollstaendige Dokumentzeile fuer die OCR-Pruefung.",
+                fontsize=8,
+            )
     image = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
     scanned = pymupdf.open()
     target = scanned.new_page(width=595, height=842)
@@ -38,4 +45,4 @@ def create(output):
 
 
 if __name__ == "__main__":
-    print(create(sys.argv[1]))
+    print(create(sys.argv[1], "--dense" in sys.argv[2:]))
