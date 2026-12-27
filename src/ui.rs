@@ -950,8 +950,9 @@ impl App {
                     }),
             )
             .show(ctx, |ui| {
+                crate::ui_chrome::title_spacing(ui);
                 ui.horizontal(|ui| {
-                    ui.menu_button(egui::RichText::new("ScanPilot").strong(), |ui| {
+                    ui.menu_button(crate::ui_chrome::title_text("ScanPilot").strong(), |ui| {
                         if ui.button(tr("Settings")).clicked() {
                             self.begin_settings();
                             ui.close();
@@ -978,9 +979,21 @@ impl App {
                             ui.close();
                         }
                     });
-                    ui.selectable_value(&mut self.view, View::Inbox, tr("Inbox"));
-                    ui.selectable_value(&mut self.view, View::History, tr("Archive"));
-                    ui.selectable_value(&mut self.view, View::Test, tr("Test mode"));
+                    ui.selectable_value(
+                        &mut self.view,
+                        View::Inbox,
+                        crate::ui_chrome::title_text(tr("Inbox")),
+                    );
+                    ui.selectable_value(
+                        &mut self.view,
+                        View::History,
+                        crate::ui_chrome::title_text(tr("Archive")),
+                    );
+                    ui.selectable_value(
+                        &mut self.view,
+                        View::Test,
+                        crate::ui_chrome::title_text(tr("Test mode")),
+                    );
                     if crate::ui_chrome::button(
                         ui,
                         crate::ui_chrome::Icon::Pause(self.paused),
@@ -997,7 +1010,10 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         crate::ui_chrome::window_controls(ui, ctx);
                         let drag = ui.allocate_response(
-                            egui::vec2(ui.available_width().max(0.0), 32.0),
+                            egui::vec2(
+                                ui.available_width().max(0.0),
+                                crate::ui_chrome::CONTROL_HEIGHT,
+                            ),
                             egui::Sense::click_and_drag(),
                         );
                         if drag.is_pointer_button_down_on()
@@ -4323,8 +4339,19 @@ mod tests {
         for paused in [false, true] {
             app.paused = paused;
             let output = ctx.run(raw_frame(1000.0, 600.0, vec![]), |ctx| app.toolbar(ctx));
-            let test_mode = text_position(&output, "Test mode");
-            let position = test_mode + egui::vec2(80.0, 0.0);
+            let position = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.rect.size()
+                            == egui::vec2(26.0, crate::ui_chrome::CONTROL_HEIGHT - 2.0) =>
+                    {
+                        Some(rect.rect.center())
+                    }
+                    _ => None,
+                })
+                .expect("pause button background");
             assert_eq!(
                 output.shapes.iter().any(|shape| matches!(
                 &shape.shape, egui::Shape::Rect(rect) if rect.fill == amber)),

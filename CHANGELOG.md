@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.1 — Balanced title-bar sizing
+
+- Enlarge title-bar text to 18 points and align navigation, pause and window buttons at a shared compact 26-point height.
+- Reduce pause and minimize/maximize/close button widths while preserving window actions and drag behavior.
+
 ## 0.9.0 — Refined title bar and application menu
 
 - Replace text-glyph window controls with uniform vector icons in equally sized buttons near the right edge.

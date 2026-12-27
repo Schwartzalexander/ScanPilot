@@ -2,6 +2,17 @@
 use crate::ui_text::tr;
 use eframe::egui;
 
+pub(super) const CONTROL_HEIGHT: f32 = 26.0;
+
+pub(super) fn title_text(text: &str) -> egui::RichText {
+    egui::RichText::new(text).size(18.0)
+}
+
+pub(super) fn title_spacing(ui: &mut egui::Ui) {
+    ui.spacing_mut().interact_size.y = CONTROL_HEIGHT;
+    ui.spacing_mut().button_padding.y = 2.0;
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
     Minimize,
@@ -13,8 +24,8 @@ pub(super) enum Icon {
 
 pub(super) fn button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
     let size = match icon {
-        Icon::Pause(_) => egui::vec2(34.0, 30.0),
-        _ => egui::vec2(44.0, 32.0),
+        Icon::Pause(_) => egui::vec2(28.0, CONTROL_HEIGHT),
+        _ => egui::vec2(36.0, CONTROL_HEIGHT),
     };
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     response.widget_info(|| {
@@ -144,7 +155,7 @@ mod tests {
                     .show(ctx, |ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let [close, maximize, minimize] = window_controls(ui, ctx);
-                            assert_eq!(close.size(), egui::vec2(44.0, 32.0));
+                            assert_eq!(close.size(), egui::vec2(36.0, CONTROL_HEIGHT));
                             assert_eq!(close.size(), maximize.size());
                             assert_eq!(close.size(), minimize.size());
                             assert_eq!(close.right(), width - 3.0);
@@ -155,5 +166,40 @@ mod tests {
                     });
             });
         }
+    }
+
+    #[test]
+    fn title_text_and_all_buttons_share_height_and_vertical_alignment() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::TopBottomPanel::top("title-alignment").show(ctx, |ui| {
+                title_spacing(ui);
+                ui.horizontal(|ui| {
+                    let menu = ui.menu_button(title_text("ScanPilot").strong(), |_| {});
+                    let inbox = ui.selectable_label(true, title_text("Posteingang"));
+                    let archive = ui.selectable_label(false, title_text("Archiv"));
+                    let test = ui.selectable_label(false, title_text("Testmodus"));
+                    let pause = button(ui, Icon::Pause(false), "Pause");
+                    let paused = button(ui, Icon::Pause(true), "Resume");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let controls = window_controls(ui, ctx);
+                        for rect in [
+                            menu.response.rect,
+                            inbox.rect,
+                            archive.rect,
+                            test.rect,
+                            pause.rect,
+                            paused.rect,
+                        ]
+                        .into_iter()
+                        .chain(controls)
+                        {
+                            assert_eq!(rect.height(), CONTROL_HEIGHT);
+                            assert_eq!(rect.center().y, pause.rect.center().y);
+                        }
+                    });
+                });
+            });
+        });
     }
 }
