@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0 — Responsive inbox and retained history
+
+- Keep inbox membership tied to existing files in the configured input folder; retain other profiles in history.
+- Share proportional, persistent table columns with read-only, selectable history rows.
+- Add full-row context menus, populated-only value categories and manual folder selection inside New path.
+- Use a single-line title/menu bar, immediate native dragging, edge resizing and File-menu index refresh.
+- Persist PDF preview height and support Ctrl+wheel zoom.
+- Retain the detailed automatic summary in SQLite; backfill older analyzed profiles automatically.
+- Replace the plain move button with original archive artwork.
+- Include the table-review foundation: immediate filename selection, explicit move actions, OCR dialogs and grouped copyable values.
+- Discover installed models through Ollama and local manifests; select summary and question models independently.
+- Store short and detailed summaries with independent copy buttons.
+- Include German/English UI settings, explained settings and sharper PDF previews with selectable OCR overlays.
+- Add bounded detached PDF snapshots and synthetic regression tests for table gestures, history, summaries and file freedom.
+
 ## 0.2.4 — Release moved PDFs
 
 - Finalize Windows transfers with an atomic no-replace rename, consuming the temporary name rather than leaving a hardlink alias.
@@ -9,15 +24,6 @@
 ## 0.2.3 — Project release discipline
 
 - Persist project-specific versioning, verification, commit and push rules in AGENTS.md.
-
-## Unreleased — Table review and task-specific models
-
-- Replace inbox details with a review table, immediate filename selection and explicit move buttons.
-- Move OCR detail and document actions into dialogs and context menus; group copyable values by type.
-- Discover installed models automatically through Ollama and local manifests; select models separately for summaries and questions.
-- Store short and detailed summaries, with independent copy buttons and on-demand backfill of older profiles.
-- Add German/English interface selection, explained non-duplicated settings and a combined title/menu bar.
-- Render sharper PDF previews with a selectable OCR overlay; show clean relative archive paths.
 
 ## 0.2.2 — Restore hidden windows reliably
 

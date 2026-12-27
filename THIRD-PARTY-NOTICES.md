@@ -90,3 +90,7 @@ Windows editions still require manual verification.
 `assets/scanpilot.svg`, `.png` and `.ico` are original ScanPilot artwork: a
 teal/cyan document and compass. They contain no downloaded logo or stock art and
 are distributed under the same AGPL-3.0-or-later terms as ScanPilot's original source.
+
+`assets/move-to-archive.svg` is original hand-authored vector artwork (document,
+arrow and archive folder), distributed under those same terms. It contains no
+downloaded icon or stock art.

@@ -32,10 +32,12 @@ def load_pdf(request):
     require(path.suffix.lower() == ".pdf", "Only PDF files are supported.")
     require(path.stat().st_size <= request["max_pdf_mb"] * 1024 * 1024, "PDF exceeds the configured size limit.")
     with path.open("rb") as stream:
-        require(stream.read(1024).lstrip().startswith(b"%PDF-"), "File does not have a PDF header.")
+        snapshot = stream.read(request["max_pdf_mb"] * 1024 * 1024 + 1)
+    require(len(snapshot) <= request["max_pdf_mb"] * 1024 * 1024, "PDF exceeds the configured size limit.")
+    require(snapshot[:1024].lstrip().startswith(b"%PDF-"), "File does not have a PDF header.")
     # Parse a detached snapshot: rendering/OCR must never retain an OS handle
     # that prevents the user editing, moving or deleting the original PDF.
-    document = pymupdf.open(stream=path.read_bytes(), filetype="pdf")
+    document = pymupdf.open(stream=snapshot, filetype="pdf")
     require(document.is_pdf, "Input is not a PDF.")
     require(not document.is_encrypted and not document.needs_pass, "Encrypted/password-protected PDFs are unsupported. Export an unencrypted copy first.")
     require(document.xref_get_key(-1, "Encrypt")[0] == "null",

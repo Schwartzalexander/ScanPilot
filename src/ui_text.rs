@@ -23,6 +23,7 @@ pub fn tr(text: &str) -> &str {
         "Original filename" => ("Original-Dateiname", "Original filename"),
         "New filename" => ("Neuer Dateiname", "New filename"),
         "Suggested path" => ("Vorgeschlagener Pfad", "Suggested path"),
+        "New path" => ("Neuer Pfad", "New path"),
         "Move" => ("Verschieben", "Move"),
         "Create folder" => ("Ordner erstellen", "Create folder"),
         "Explicitly approve creating the suggested folder." => (

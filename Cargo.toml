@@ -1,6 +1,6 @@
 [package]
 name = "scanpilot"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 description = "Portable local-first PDF inbox assistant"
@@ -10,7 +10,7 @@ anyhow = "1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 eframe = { version = "0.33", features = ["persistence"] }
-egui_extras = { version = "0.33", features = ["image"] }
+egui_extras = { version = "0.33", features = ["image", "svg"] }
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 notify = "8"
 rand = "0.9"

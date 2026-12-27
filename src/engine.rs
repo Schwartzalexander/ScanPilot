@@ -218,6 +218,7 @@ pub fn spawn(app_dir: PathBuf, config: Config) -> Result<EngineHandle> {
                 stable: HashMap::new(),
                 observed: HashMap::new(),
                 skipped: HashSet::new(),
+                summary_attempted: HashSet::new(),
                 last_scan: Instant::now() - Duration::from_secs(3600),
                 last_index: Instant::now() - Duration::from_secs(3600),
             };
@@ -240,6 +241,7 @@ struct Worker {
     directories: Vec<index::Directory>,
     stable: HashMap<PathBuf, (u64, SystemTime, Instant)>,
     skipped: HashSet<PathBuf>,
+    summary_attempted: HashSet<String>,
     observed: HashMap<PathBuf, (u64, SystemTime)>,
     last_scan: Instant,
     last_index: Instant,
@@ -453,6 +455,17 @@ impl Worker {
                         }
                     }
                     self.snapshot()?;
+                } else if let Some(doc) = self.store.documents()?.into_iter().find(|d| {
+                    !self.summary_attempted.contains(&d.id)
+                        && !d.pages.is_empty()
+                        && d.metadata
+                            .as_ref()
+                            .is_some_and(|m| m.detailed_summary.trim().is_empty())
+                }) {
+                    // Legacy profiles use their saved text, even when the PDF
+                    // has disappeared. One attempt per run avoids offline hot loops.
+                    self.summary_attempted.insert(doc.id.clone());
+                    self.command(Command::GenerateSummary(doc.id))?;
                 }
             }
         }
@@ -526,7 +539,9 @@ impl Worker {
                 }
                 // Preserve subsecond precision and size; persisted second-resolution
                 // timestamps are not a safe change detector. Rehash on every restart.
-                if docs[i].status != "missing" && self.observed.get(&path) == Some(&signature) {
+                if !["missing", "filed", "deleted"].contains(&docs[i].status.as_str())
+                    && self.observed.get(&path) == Some(&signature)
+                {
                     continue;
                 }
             }
@@ -564,7 +579,7 @@ impl Worker {
             };
             if let Some(i) = known {
                 if docs[i].current_hash == hash {
-                    if docs[i].status == "missing" {
+                    if ["missing", "filed"].contains(&docs[i].status.as_str()) {
                         docs[i].status = if docs[i].metadata.is_some() && !docs[i].names.is_empty()
                         {
                             "ready_to_file"
@@ -599,7 +614,7 @@ impl Worker {
                     .find(|d| d.current_hash == hash && !Path::new(&d.path).exists())
                 {
                     old.path = path.to_string_lossy().into();
-                    if old.status == "missing" {
+                    if ["missing", "filed"].contains(&old.status.as_str()) {
                         old.status = if old.metadata.is_some() && !old.names.is_empty() {
                             "ready_to_file"
                         } else {
@@ -620,7 +635,7 @@ impl Worker {
         }
         for mut doc in self.store.documents()? {
             if !Path::new(&doc.path).exists()
-                && !["missing", "deleted"].contains(&doc.status.as_str())
+                && !["missing", "deleted", "filed"].contains(&doc.status.as_str())
             {
                 doc.status = "missing".into();
                 doc.error = Some("File was externally moved or deleted. Reconciliation will recover a matching inbox file.".into());
@@ -1757,6 +1772,7 @@ mod tests {
                 directories,
                 stable: HashMap::new(),
                 skipped: HashSet::new(),
+                summary_attempted: HashSet::new(),
                 observed: HashMap::new(),
                 last_scan: Instant::now(),
                 last_index: Instant::now(),

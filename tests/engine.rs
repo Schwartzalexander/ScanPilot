@@ -254,6 +254,11 @@ fn watcher_arrival_mocked_ollama_external_rename_and_restart_preserve_identity()
             && !documents[0].destinations.is_empty()
     })?;
     assert_eq!(documents[0].id, document.id);
+    assert_eq!(
+        documents[0].metadata.as_ref().unwrap().detailed_summary,
+        "Detailed synthetic fixture",
+        "Detailed summary must be generated and saved without a UI summary request"
+    );
     assert!(!path.exists());
     assert_eq!(server.join().expect("Mock server panicked")?, 3);
 
@@ -273,6 +278,10 @@ fn watcher_arrival_mocked_ollama_external_rename_and_restart_preserve_identity()
     assert_eq!(documents[0].id, document.id);
     assert_eq!(documents[0].pages.len(), 1);
     assert!(documents[0].metadata.is_some());
+    assert_eq!(
+        documents[0].metadata.as_ref().unwrap().detailed_summary,
+        "Detailed synthetic fixture"
+    );
     assert_eq!(
         Store::open(&app.join("state.db"))?
             .operations()?
