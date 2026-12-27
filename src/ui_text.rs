@@ -31,6 +31,26 @@ pub fn tr(text: &str) -> &str {
             "Explicitly approve creating the suggested folder.",
         ),
         "Move to archive" => ("Ins Archiv verschieben", "Move to archive"),
+        "Document cannot be moved" => (
+            "Dokument kann nicht verschoben werden",
+            "Document cannot be moved",
+        ),
+        "An interrupted file operation must be resolved first. Open OCR details and choose Retry." => {
+            (
+                "Ein unterbrochener Dateivorgang muss zuerst geklärt werden. Öffne die OCR-Details und wähle „Erneut versuchen“.",
+                "An interrupted file operation must be resolved first. Open OCR details and choose Retry.",
+            )
+        }
+        "No inbox documents are available to move." => (
+            "Es sind keine Dokumente im Posteingang zum Verschieben vorhanden.",
+            "No inbox documents are available to move.",
+        ),
+        "OCR is not required for moving. The plan includes inbox documents even if OCR failed. Choose a destination for each document before confirming." => {
+            (
+                "Zum Verschieben ist keine erfolgreiche OCR nötig. Der Plan enthält auch Dokumente mit fehlgeschlagener OCR. Wähle vor dem Bestätigen für jedes Dokument einen Zielordner.",
+                "OCR is not required for moving. The plan includes inbox documents even if OCR failed. Choose a destination for each document before confirming.",
+            )
+        }
         "Document is not ready to move" => (
             "Dokument ist noch nicht ablagebereit",
             "Document is not ready to move",

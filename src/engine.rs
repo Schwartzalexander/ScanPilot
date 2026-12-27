@@ -1373,9 +1373,8 @@ impl Worker {
                 self.ensure_inbox_document(&doc)?;
                 self.ensure_no_pending_operations(&doc.id)?;
                 self.check_source(&doc)?;
-                if !["ready_to_file", "duplicate"].contains(&doc.status.as_str()) {
-                    bail!("Only fully analyzed documents can be filed");
-                }
+                // Explicit filing does not require successful OCR or analysis.
+                // Keep all filesystem identity, pending-journal and destination checks.
                 // Manual picker returns an existing allowed directory, never unrestricted model paths.
                 let (folder, created) = index::validate_destination_with_created(
                     &self.config,
@@ -1898,6 +1897,108 @@ mod tests {
         worker.reconcile()
     }
 
+    #[test]
+    fn explicit_filing_works_without_ocr_metadata_or_generated_names() -> Result<()> {
+        for status in [
+            "failed",
+            "retry_pending",
+            "queued",
+            "OCR",
+            "correcting",
+            "analyzing",
+        ] {
+            let (_temporary, mut worker) = worker()?;
+            let source = worker.config.inbox.path.join("Scanner original.pdf");
+            fs::write(&source, pdf_bytes('F'))?;
+            discover(&mut worker)?;
+            let mut doc = worker.store.documents()?.remove(0);
+            doc.status = status.into();
+            doc.error = Some("OCR unavailable".into());
+            worker.store.save(&doc)?;
+            assert!(doc.pages.is_empty() && doc.names.is_empty() && doc.metadata.is_none());
+            worker.command(Command::File {
+                id: doc.id.clone(),
+                destination: Destination {
+                    directory_id: String::new(),
+                    path: worker.config.archive.roots[0].to_string_lossy().into(),
+                    reason: "Manual folder selection".into(),
+                    new_components: vec![],
+                },
+                approve_new: false,
+            })?;
+            let filed = worker.find(&doc.id)?;
+            assert_eq!(
+                filed.status, "filed",
+                "OCR state {status} should not block filing"
+            );
+            assert_eq!(
+                Path::new(&filed.path).file_name().unwrap(),
+                "Scanner original.pdf"
+            );
+            assert_eq!(fs::read(&filed.path)?, pdf_bytes('F'));
+            assert!(!source.exists());
+            assert!(filed.pages.is_empty() && filed.metadata.is_none());
+            assert!(filed.error.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn filing_after_ocr_failure_still_rejects_changed_files_and_unresolved_operations() -> Result<()>
+    {
+        let (_temporary, mut worker) = worker()?;
+        let source = worker.config.inbox.path.join("failed.pdf");
+        fs::write(&source, pdf_bytes('F'))?;
+        discover(&mut worker)?;
+        let mut doc = worker.store.documents()?.remove(0);
+        doc.status = "failed".into();
+        worker.store.save(&doc)?;
+        let destination = Destination {
+            directory_id: String::new(),
+            path: worker.config.archive.roots[0].to_string_lossy().into(),
+            reason: "Manual".into(),
+            new_components: vec![],
+        };
+        fs::write(&source, pdf_bytes('X'))?;
+        assert!(
+            worker
+                .command(Command::File {
+                    id: doc.id.clone(),
+                    destination: destination.clone(),
+                    approve_new: false
+                })
+                .is_err()
+        );
+        assert!(source.exists());
+        assert_eq!(fs::read_dir(&worker.config.archive.roots[0])?.count(), 0);
+        fs::write(&source, pdf_bytes('F'))?;
+        worker.store.save_operation(&Operation {
+            id: uuid::Uuid::new_v4().to_string(),
+            document_id: doc.id.clone(),
+            kind: "move".into(),
+            source: doc.path.clone(),
+            destination: worker.config.archive.roots[0]
+                .join("failed.pdf")
+                .to_string_lossy()
+                .into(),
+            hash: doc.current_hash.clone(),
+            status: "prepared".into(),
+            timestamp: "fixture".into(),
+        })?;
+        assert!(
+            worker
+                .command(Command::File {
+                    id: doc.id.clone(),
+                    destination,
+                    approve_new: false
+                })
+                .is_err()
+        );
+        assert!(source.exists());
+        assert_eq!(worker.find(&doc.id)?.status, "failed");
+        assert_eq!(fs::read_dir(&worker.config.archive.roots[0])?.count(), 0);
+        Ok(())
+    }
     #[test]
     fn ocr_details_retry_recovers_only_its_document_and_reuses_saved_ocr() -> Result<()> {
         let (_temporary, mut worker) = worker()?;

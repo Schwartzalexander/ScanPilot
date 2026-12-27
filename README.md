@@ -58,6 +58,10 @@ database while the application is running.
 - The inbox is a table: selecting a suggested filename renames immediately; selecting
   a destination does not move the document until its move-arrow button is clicked.
   Successful moves remove the row from the inbox and retain it in History.
+- Explicit filing also works when OCR/analysis fails or has not completed.
+  Choose an archive folder manually when no destination was suggested; the
+  current filename is retained. File-identity and interrupted-operation safety
+  checks still apply.
 - Displayed archive paths are relative to the configured archive root. The OCR status
   opens a detail dialog; other document actions are in the row's context menu.
 - History records renames/moves and supports hash-checked undo across restarts.

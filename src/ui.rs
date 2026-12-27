@@ -246,10 +246,16 @@ fn can_use_fresh_ocr(doc: &Document) -> bool {
 }
 
 fn can_file(doc: &Document) -> bool {
-    matches!(doc.status.as_str(), "ready_to_file" | "duplicate")
+    // Explicit filing does not depend on OCR. The engine validates the actual file.
+    !matches!(doc.status.as_str(), "filed" | "deleted")
 }
 
-fn move_disabled_reason(doc: &Document, choice: &Choice, closing: bool) -> Option<String> {
+fn move_disabled_reason(
+    doc: &Document,
+    choice: &Choice,
+    closing: bool,
+    pending_operation: bool,
+) -> Option<String> {
     let mut reasons = Vec::new();
     if closing {
         reasons.push(tr("The application is closing; no more files can be moved.").to_owned());
@@ -257,13 +263,12 @@ fn move_disabled_reason(doc: &Document, choice: &Choice, closing: bool) -> Optio
     if !can_file(doc) {
         reasons.push(format!(
             "{}: {}.",
-            tr("Document is not ready to move"),
+            tr("Document cannot be moved"),
             tr(&doc.status)
         ));
-        if doc.error.is_some() {
-            reasons
-                .push(tr("Open OCR details to review the error and retry processing.").to_owned());
-        }
+    }
+    if pending_operation {
+        reasons.push(tr("An interrupted file operation must be resolved first. Open OCR details and choose Retry.").to_owned());
     }
     match &choice.destination {
         None => reasons.push(tr("Choose a destination in the New path dropdown.").to_owned()),
@@ -1779,8 +1784,17 @@ impl App {
                         if !history {
                             row.col(|ui| {
                                 let choice = self.choice(&doc).clone();
-                                let disabled_reason =
-                                    move_disabled_reason(&doc, &choice, self.exit_started);
+                                let pending_operation = self.operations.iter().any(|operation| {
+                                    operation.document_id == doc.id
+                                        && !["completed", "undone", "aborted"]
+                                            .contains(&operation.status.as_str())
+                                });
+                                let disabled_reason = move_disabled_reason(
+                                    &doc,
+                                    &choice,
+                                    self.exit_started,
+                                    pending_operation,
+                                );
                                 let response = ui.add_enabled(
                                     disabled_reason.is_none(),
                                     egui::Button::image(
@@ -2136,7 +2150,7 @@ impl App {
         self.selected = selected;
         if self.plan.is_empty() {
             self.errors
-                .push(tr("No ready documents are available to move.").into());
+                .push(tr("No inbox documents are available to move.").into());
         }
     }
 
@@ -2228,7 +2242,7 @@ impl App {
                 "Each item is revalidated by the engine. Conflicts never overwrite another file.",
             ));
             ui.label(tr("Results and individual failures appear in the inbox and operation history."));
-            ui.label(tr("Only ready inbox documents are included. Documents without a destination must be configured before confirmation; other documents remain in the inbox."));
+            ui.label(tr("OCR is not required for moving. The plan includes inbox documents even if OCR failed. Choose a destination for each document before confirming."));
             let mut valid = true;
             egui::ScrollArea::vertical()
                 .max_height(480.0)
@@ -2236,6 +2250,12 @@ impl App {
                     for item in &mut self.plan {
                         ui.push_id(&item.id, |ui| {
                             ui.label(relative_path(&item.source, &self.config.archive.roots));
+                            if self.operations.iter().any(|operation| operation.document_id == item.id
+                                && !["completed", "undone", "aborted"].contains(&operation.status.as_str()))
+                            {
+                                ui.colored_label(egui::Color32::LIGHT_RED, tr("An interrupted file operation must be resolved first. Open OCR details and choose Retry."));
+                                valid = false;
+                            }
                             if self.plan_filing {
                                 if let Some(destination) = &item.destination {
                                     ui.label(format!("→ {}\\{}", destination_label(destination, &self.config.archive.roots), item.name));
@@ -4443,16 +4463,9 @@ mod tests {
             set_language(language);
             doc.status = "failed".into();
             doc.error = Some("Synthetic failure".into());
-            let reason = move_disabled_reason(&doc, &choice, false).unwrap();
-            for label in [
-                "Document is not ready to move",
-                "Open OCR details to review the error and retry processing.",
-                "Choose a destination in the New path dropdown.",
-            ] {
-                assert!(reason.contains(tr(label)));
-            }
-            doc.status = "ready_to_file".into();
-            doc.error = None;
+            let reason = move_disabled_reason(&doc, &choice, false, false).unwrap();
+            assert!(reason.contains(tr("Choose a destination in the New path dropdown.")));
+            assert!(!reason.contains(tr("Document is not ready to move")));
             doc.correction_state = CorrectionState::Fallback;
             choice.destination = Some(Destination {
                 directory_id: "fixture".into(),
@@ -4460,15 +4473,20 @@ mod tests {
                 reason: "Synthetic".into(),
                 new_components: vec!["New folder".into()],
             });
-            let reason = move_disabled_reason(&doc, &choice, false).unwrap();
+            let reason = move_disabled_reason(&doc, &choice, false, false).unwrap();
             assert!(reason.contains(tr(
                 "Approve the new folder first: enable Create folder in the New path dropdown."
             )));
             assert!(reason.contains("New folder"));
             choice.approve_new = true;
-            assert!(move_disabled_reason(&doc, &choice, false).is_none());
             assert!(
-                move_disabled_reason(&doc, &choice, true)
+                move_disabled_reason(&doc, &choice, false, false).is_none(),
+                "Failed OCR must not block an explicitly approved move"
+            );
+            assert!(move_disabled_reason(&doc, &choice, false, true).unwrap().contains(tr(
+                "An interrupted file operation must be resolved first. Open OCR details and choose Retry.")));
+            assert!(
+                move_disabled_reason(&doc, &choice, true, false)
                     .unwrap()
                     .contains(tr(
                         "The application is closing; no more files can be moved."
@@ -4774,6 +4792,7 @@ mod tests {
             ("a.pdf", "ready_to_file"),
             ("b.pdf", "duplicate"),
             ("pending.pdf", "queued"),
+            ("failed.pdf", "failed"),
         ] {
             let source = dir.path().join(name);
             std::fs::write(&source, b"synthetic").unwrap();
@@ -4789,7 +4808,7 @@ mod tests {
         }
         app.selected.insert("unrelated-hidden-selection".into());
         app.prepare_move_all();
-        assert_eq!(app.plan.len(), 2);
+        assert_eq!(app.plan.len(), 4);
         assert!(app.selected.contains("unrelated-hidden-selection"));
         assert!(commands.try_recv().is_err());
         let ctx = egui::Context::default();
@@ -4814,12 +4833,13 @@ mod tests {
         frame(
             &mut app,
             pointer_click(
-                text_position(&output, "Confirm operations (2)"),
+                text_position(&output, "Confirm operations (4)"),
                 egui::PointerButton::Primary,
             ),
         );
-        assert!(matches!(commands.try_recv().unwrap(), Command::File { .. }));
-        assert!(matches!(commands.try_recv().unwrap(), Command::File { .. }));
+        for _ in 0..4 {
+            assert!(matches!(commands.try_recv().unwrap(), Command::File { .. }));
+        }
         assert!(commands.try_recv().is_err());
     }
 
@@ -5237,7 +5257,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_ocr_recovery_is_available_for_failed_documents_but_filing_stays_guarded() {
+    fn manual_filing_does_not_depend_on_successful_ocr() {
         let mut document = Document::new(Path::new("missing.pdf"), "fixture".into());
         document.status = "failed".into();
         assert!(!can_use_fresh_ocr(&document));
@@ -5246,15 +5266,69 @@ mod tests {
             ..Default::default()
         });
         assert!(can_use_fresh_ocr(&document));
-        assert!(!can_file(&document));
+        assert!(can_file(&document));
         document.status = "retry_pending".into();
         assert!(can_use_fresh_ocr(&document));
-        assert!(!can_file(&document));
+        assert!(can_file(&document));
         document.correction_state = CorrectionState::Fallback;
         document.status = "ready_to_file".into();
         assert!(can_file(&document));
         document.status = "duplicate".into();
         assert!(can_file(&document));
+        document.status = "filed".into();
+        assert!(!can_file(&document));
+        document.status = "deleted".into();
+        assert!(!can_file(&document));
+    }
+
+    #[test]
+    fn failed_ocr_row_can_move_to_a_manually_selected_folder() {
+        set_language("en");
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Scanner original.pdf");
+        std::fs::write(&source, b"synthetic").unwrap();
+        let mut doc = Document::new(&source, "fixture".into());
+        doc.status = "failed".into();
+        doc.error = Some("OCR failed before producing any text".into());
+        let mut app = test_app(dir.path().to_owned());
+        app.documents.push(doc.clone());
+        let manual = Destination {
+            directory_id: String::new(),
+            path: "Archive".into(),
+            reason: "Manual selection".into(),
+            new_components: vec![],
+        };
+        app.choice(&doc).destination = Some(manual.clone());
+        let (sender, commands) = mpsc::channel();
+        app.engine.sender = sender;
+        let ctx = egui::Context::default();
+        let mut frame = |events| {
+            ctx.run(raw_frame(1000.0, 700.0, events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.inbox(ui));
+            })
+        };
+        frame(vec![]);
+        let output = frame(vec![]);
+        let pos = egui::pos2(
+            text_position(&output, "Move").x + 8.0,
+            text_position(&output, "Pending").y + 3.0,
+        );
+        frame(pointer_click(pos, egui::PointerButton::Primary));
+        let Command::File {
+            id,
+            destination,
+            approve_new,
+        } = commands.try_recv().unwrap()
+        else {
+            panic!("Expected an explicit File command")
+        };
+        assert_eq!(id, doc.id);
+        assert_eq!(destination.path, manual.path);
+        assert!(!approve_new);
+        assert!(
+            commands.try_recv().is_err(),
+            "Moving must not implicitly retry OCR"
+        );
     }
 
     #[test]

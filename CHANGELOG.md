@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0 — File documents independently of OCR
+
+- Allow explicit and batch filing without successful OCR, metadata, suggested names or completed analysis.
+- Keep original filenames when no generated name exists; manual destination selection remains available.
+- Retain hash verification, inbox containment, no-overwrite behavior, folder approval and pending-journal protections.
+- Explain interrupted-operation blockers separately from OCR outcomes.
+
 ## 0.4.5 — Retry directly from OCR details
 
 - Add Retry for failed processing and Retry OCR correction for fresh-OCR fallback directly above the saved page text.
