@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 — Confirmed table deletion and batch actions
+
+- Add confirmed inbox-file recycling and separate database-only removal of history profiles, including batch deletion.
+- Put row checkboxes in their own column with a filtered-visible master checkbox in both tables.
+- Remove select/clear and batch-rename buttons; retain immediate dropdown renaming.
+- Add a confirmed Move all action for ready inbox documents, independent of the current selection.
+- Revalidate confirmed file identity and inbox membership before recycling; never delete PDFs when forgetting history.
+
 ## 0.3.0 — Responsive inbox and retained history
 
 - Keep inbox membership tied to existing files in the configured input folder; retain other profiles in history.

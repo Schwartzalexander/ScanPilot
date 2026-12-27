@@ -73,6 +73,12 @@ struct Plan {
     approve_new: bool,
 }
 
+#[derive(Clone)]
+struct DeleteRequest {
+    documents: Vec<Document>,
+    history: bool,
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum View {
     Inbox,
@@ -287,6 +293,7 @@ struct App {
     documents: Vec<Document>,
     operations: Vec<Operation>,
     selected: HashSet<String>,
+    history_selected: HashSet<String>,
     focused: Option<String>,
     choices: HashMap<String, Choice>,
     view: View,
@@ -308,6 +315,7 @@ struct App {
     copy_import: bool,
     recycle_target: Option<Document>,
     recycle_acknowledged: bool,
+    delete_request: Option<DeleteRequest>,
     test_result: Option<Document>,
     test_busy: bool,
     page: usize,
@@ -393,6 +401,7 @@ impl App {
             documents: vec![],
             operations: vec![],
             selected: HashSet::new(),
+            history_selected: HashSet::new(),
             focused: None,
             choices: HashMap::new(),
             view: View::Inbox,
@@ -414,6 +423,7 @@ impl App {
             copy_import: false,
             recycle_target: None,
             recycle_acknowledged: false,
+            delete_request: None,
             test_result: None,
             test_busy: false,
             page: 0,
@@ -517,6 +527,21 @@ impl App {
                             .iter()
                             .any(|d| &d.id == id && d.status != "filed")
                     });
+                    self.history_selected
+                        .retain(|id| self.documents.iter().any(|d| &d.id == id));
+                    self.summary_windows
+                        .retain(|id, _| self.documents.iter().any(|d| &d.id == id));
+                    self.chat_windows
+                        .retain(|id, _| self.documents.iter().any(|d| &d.id == id));
+                    if self
+                        .focused
+                        .as_ref()
+                        .is_some_and(|id| !self.documents.iter().any(|d| &d.id == id))
+                    {
+                        self.focused = None;
+                        self.preview_key = None;
+                        self.preview_image = None;
+                    }
                     for doc in &self.documents {
                         if let Some(choice) = self.choices.get_mut(&doc.id) {
                             choice.name = Path::new(&doc.path)
@@ -1052,6 +1077,24 @@ impl App {
                 &serde_json::to_string_pretty(&doc.metadata).unwrap_or_default(),
             );
         });
+        if self.view == View::History || self.view == View::Inbox {
+            ui.separator();
+            let history = self.view == View::History;
+            if ui
+                .button(tr(if history {
+                    "Remove history entry…"
+                } else {
+                    "Delete file…"
+                }))
+                .clicked()
+            {
+                self.delete_request = Some(DeleteRequest {
+                    documents: vec![doc.clone()],
+                    history,
+                });
+                ui.close();
+            }
+        }
         if self.view == View::History {
             return;
         }
@@ -1249,7 +1292,6 @@ impl App {
                 .hint_text(tr("Search name, path, metadata…"))
                 .desired_width(f32::INFINITY),
         );
-        let mut select_visible = false;
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("status-filter")
                 .selected_text(tr(&self.filter))
@@ -1279,12 +1321,6 @@ impl App {
                         ui.selectable_value(&mut self.sort, index, tr(label));
                     }
                 });
-            if ui.small_button(tr("Select visible")).clicked() {
-                select_visible = true;
-            }
-            if ui.small_button(tr("Clear")).clicked() {
-                self.selected.clear();
-            }
             if ui
                 .add_enabled(
                     !self.selected.is_empty(),
@@ -1294,15 +1330,10 @@ impl App {
             {
                 self.prepare_plan(true);
             }
-            if ui
-                .add_enabled(
-                    !self.selected.is_empty(),
-                    egui::Button::new(tr("Batch rename…")),
-                )
-                .clicked()
-            {
-                self.prepare_plan(false);
+            if ui.button(tr("Move all…")).clicked() {
+                self.prepare_move_all();
             }
+            self.delete_selected_button(ui, false);
         });
         let needle = self.search.to_lowercase();
         let mut docs: Vec<_> = self
@@ -1321,9 +1352,6 @@ impl App {
             })
             .cloned()
             .collect();
-        if select_visible {
-            self.selected.extend(docs.iter().map(|d| d.id.clone()));
-        }
         match self.sort {
             0 => docs.sort_by_key(|doc| std::cmp::Reverse(doc.modified_at)),
             1 => docs.sort_by_key(|doc| doc.modified_at),
@@ -1359,8 +1387,10 @@ impl App {
         use egui_extras::{Column, TableBuilder};
         let count = if history { 4 } else { 5 };
         let total: f32 = self.table_weights[..count].iter().sum();
+        let selection_width = 28.0;
         let available = (ui.available_width()
-            - ui.spacing().item_spacing.x * (count - 1) as f32
+            - selection_width
+            - ui.spacing().item_spacing.x * count as f32
             - ui.spacing().scroll.bar_width
             - 4.0)
             .max(1.0);
@@ -1372,12 +1402,40 @@ impl App {
             })
             .striped(true)
             .resizable(false)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::exact(selection_width).clip(true));
         for weight in &self.table_weights[..count] {
             table = table.column(Column::exact(available * weight / total).clip(true));
         }
         table
             .header(28.0, |mut row| {
+                row.col(|ui| {
+                    let selected = if history {
+                        &mut self.history_selected
+                    } else {
+                        &mut self.selected
+                    };
+                    let selected_count =
+                        docs.iter().filter(|doc| selected.contains(&doc.id)).count();
+                    let mut all = !docs.is_empty() && selected_count == docs.len();
+                    let mixed = selected_count > 0 && !all;
+                    if ui
+                        .add_enabled(
+                            !docs.is_empty(),
+                            egui::Checkbox::without_text(&mut all).indeterminate(mixed),
+                        )
+                        .on_hover_text(tr("Select or clear all visible rows"))
+                        .changed()
+                    {
+                        for doc in &docs {
+                            if all {
+                                selected.insert(doc.id.clone());
+                            } else {
+                                selected.remove(&doc.id);
+                            }
+                        }
+                    }
+                });
                 for (index, title) in [
                     "Original filename",
                     "New filename",
@@ -1419,17 +1477,24 @@ impl App {
                 for doc in docs {
                     body.row(34.0, |mut row| {
                         row.col(|ui| {
+                            let selection = if history {
+                                &mut self.history_selected
+                            } else {
+                                &mut self.selected
+                            };
+                            let mut checked = selection.contains(&doc.id);
+                            if ui.checkbox(&mut checked, "").changed() {
+                                if checked {
+                                    selection.insert(doc.id.clone());
+                                } else {
+                                    selection.remove(&doc.id);
+                                }
+                            }
+                        });
+                        row.col(|ui| {
                             if history {
                                 selectable_cell(ui, &doc.original_name);
                                 return;
-                            }
-                            let mut selected = self.selected.contains(&doc.id);
-                            if ui.checkbox(&mut selected, "").changed() {
-                                if selected {
-                                    self.selected.insert(doc.id.clone());
-                                } else {
-                                    self.selected.remove(&doc.id);
-                                }
                             }
                             let response = ui
                                 .add(
@@ -1779,7 +1844,11 @@ impl App {
         let documents: Vec<_> = self
             .documents
             .iter()
-            .filter(|doc| self.selected.contains(&doc.id) && (!filing || can_file(doc)))
+            .filter(|doc| {
+                self.selected.contains(&doc.id)
+                    && in_inbox(doc, &self.config)
+                    && (!filing || can_file(doc))
+            })
             .cloned()
             .collect();
         for doc in documents {
@@ -1799,6 +1868,90 @@ impl App {
                 destination: choice.destination,
                 approve_new: choice.approve_new,
             });
+        }
+    }
+
+    fn prepare_move_all(&mut self) {
+        let selected = std::mem::take(&mut self.selected);
+        self.selected = self
+            .documents
+            .iter()
+            .filter(|d| in_inbox(d, &self.config))
+            .map(|d| d.id.clone())
+            .collect();
+        self.prepare_plan(true);
+        self.selected = selected;
+        if self.plan.is_empty() {
+            self.errors
+                .push(tr("No ready documents are available to move.").into());
+        }
+    }
+
+    fn delete_selected_button(&mut self, ui: &mut egui::Ui, history: bool) {
+        let selected = if history {
+            &self.history_selected
+        } else {
+            &self.selected
+        };
+        let documents: Vec<_> = self
+            .documents
+            .iter()
+            .filter(|doc| selected.contains(&doc.id) && in_inbox(doc, &self.config) != history)
+            .cloned()
+            .collect();
+        if ui
+            .add_enabled(
+                !documents.is_empty() && !self.exit_started,
+                egui::Button::new(tr("Delete selected…")),
+            )
+            .clicked()
+        {
+            self.delete_request = Some(DeleteRequest { documents, history });
+        }
+    }
+
+    fn deletion_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(request) = self.delete_request.clone() else {
+            return;
+        };
+        let mut confirm = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("delete-confirmation")).show(ctx, |ui| {
+            ui.set_max_width(680.0);
+            ui.heading(tr(if request.history { "Remove history entries?" } else { "Delete inbox files?" }));
+            ui.label(tr(if request.history {
+                "Only the selected database entries, saved OCR, summaries, chats and completed operation history will be removed. The PDF files will NOT be changed or deleted. This cannot be undone."
+            } else {
+                "The selected PDFs will be moved from the inbox to the Windows Recycle Bin. Their saved OCR, summaries and chats remain in history. Restore files using the Recycle Bin if needed."
+            }));
+            ui.label(format!("{}: {}", tr("Selected entries"), request.documents.len()));
+            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                for doc in &request.documents { ui.monospace(&doc.path); }
+            });
+            ui.horizontal(|ui| {
+                cancel = ui.button(tr("Cancel")).clicked();
+                confirm = ui.add_enabled(!self.exit_started, egui::Button::new(tr(if request.history {
+                    "Confirm: remove entries only"
+                } else { "Confirm: move to Recycle Bin" })).fill(egui::Color32::from_rgb(130, 35, 35))).clicked();
+            });
+        });
+        if confirm {
+            for doc in request.documents {
+                if request.history {
+                    self.send(Command::ForgetHistory(doc.id.clone()));
+                    self.history_selected.remove(&doc.id);
+                } else {
+                    self.send(Command::DeleteInbox {
+                        id: doc.id.clone(),
+                        path: PathBuf::from(&doc.path),
+                        hash: doc.current_hash,
+                    });
+                    self.selected.remove(&doc.id);
+                }
+            }
+            self.delete_request = None;
+        } else if cancel || modal.should_close() {
+            self.delete_request = None;
         }
     }
 
@@ -1822,6 +1975,7 @@ impl App {
                 "Each item is revalidated by the engine. Conflicts never overwrite another file.",
             ));
             ui.label(tr("Results and individual failures appear in the inbox and operation history."));
+            ui.label(tr("Only ready inbox documents are included. Documents without a destination must be configured before confirmation; other documents remain in the inbox."));
             let mut valid = true;
             egui::ScrollArea::vertical()
                 .max_height(480.0)
@@ -1910,6 +2064,7 @@ impl App {
                 .hint_text(tr("Filter history…"))
                 .desired_width(f32::INFINITY),
         );
+        self.delete_selected_button(ui, true);
         let needle = self.search.to_lowercase();
         let docs = self
             .documents
@@ -2731,7 +2886,11 @@ impl eframe::App for App {
                 ));
             });
         } else {
-            self.recycle_confirmation(ctx);
+            if self.delete_request.is_some() {
+                self.deletion_confirmation(ctx);
+            } else {
+                self.recycle_confirmation(ctx);
+            }
         }
         self.diagnostic_screenshot(ctx);
     }
@@ -3246,6 +3405,7 @@ mod tests {
             documents: vec![],
             operations: vec![],
             selected: HashSet::new(),
+            history_selected: HashSet::new(),
             focused: None,
             choices: HashMap::new(),
             view: View::Inbox,
@@ -3267,6 +3427,7 @@ mod tests {
             copy_import: false,
             recycle_target: None,
             recycle_acknowledged: false,
+            delete_request: None,
             test_result: None,
             test_busy: false,
             page: 0,
@@ -3623,7 +3784,7 @@ mod tests {
             let new_pos = text_position(&output, "New filename");
             assert!(move_pos.x < width - 10.0);
             assert!((move_pos.x / width - 0.9).abs() < 0.08);
-            assert!((new_pos.x / width - 0.24).abs() < 0.03);
+            assert!(((new_pos.x - 36.0) / (width - 36.0) - 0.24).abs() < 0.03);
         }
     }
 
@@ -3710,6 +3871,183 @@ mod tests {
             assert_eq!(image.size, [size as usize, size as usize]);
             assert!(image.pixels.iter().any(|pixel| pixel.a() > 0));
         }
+    }
+
+    #[test]
+    fn deletion_dialogs_explain_scope_and_never_send_commands_before_confirmation() {
+        set_language("en");
+        for history in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = test_app(dir.path().to_owned());
+            let (sender, commands) = mpsc::channel();
+            app.engine.sender = sender;
+            let doc = Document::new(&dir.path().join("Synthetic.pdf"), "fixture".into());
+            let request = DeleteRequest {
+                documents: vec![doc],
+                history,
+            };
+            app.delete_request = Some(request.clone());
+            let ctx = egui::Context::default();
+            let frame = |app: &mut App, events| {
+                ctx.run(raw_frame(1000.0, 800.0, events), |ctx| {
+                    app.deletion_confirmation(ctx)
+                })
+            };
+            frame(&mut app, vec![]);
+            let output = frame(&mut app, vec![]);
+            let texts = rendered_text(output.clone());
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains(if history { "NOT" } else { "Recycle Bin" }))
+            );
+            assert!(commands.try_recv().is_err());
+            frame(
+                &mut app,
+                pointer_click(
+                    text_position(&output, "Cancel"),
+                    egui::PointerButton::Primary,
+                ),
+            );
+            assert!(app.delete_request.is_none());
+            assert!(commands.try_recv().is_err());
+            app.delete_request = Some(request);
+            frame(&mut app, vec![]);
+            let output = frame(&mut app, vec![]);
+            frame(
+                &mut app,
+                pointer_click(
+                    text_position(
+                        &output,
+                        if history {
+                            "Confirm: remove entries only"
+                        } else {
+                            "Confirm: move to Recycle Bin"
+                        },
+                    ),
+                    egui::PointerButton::Primary,
+                ),
+            );
+            assert!(app.delete_request.is_none());
+            let command = commands.try_recv().unwrap();
+            assert!(if history {
+                matches!(command, Command::ForgetHistory(_))
+            } else {
+                matches!(command, Command::DeleteInbox { .. })
+            });
+        }
+    }
+
+    #[test]
+    fn master_checkbox_has_its_own_column_and_only_toggles_visible_rows() {
+        set_language("en");
+        for history in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = test_app(dir.path().to_owned());
+            let a = Document::new(&dir.path().join("a.pdf"), "a".into());
+            let b = Document::new(&dir.path().join("b.pdf"), "b".into());
+            let docs = vec![a.clone(), b.clone()];
+            let ctx = egui::Context::default();
+            let frame = |app: &mut App, docs: Vec<Document>, events| {
+                ctx.run(raw_frame(1000.0, 600.0, events), |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| app.document_table(ui, docs.clone(), history));
+                })
+            };
+            frame(&mut app, docs.clone(), vec![]);
+            let output = frame(&mut app, docs.clone(), vec![]);
+            let header = text_position(&output, "Original filename");
+            let master = egui::pos2(17.0, header.y + 3.0);
+            assert!(header.x > master.x + 20.0);
+            frame(
+                &mut app,
+                docs.clone(),
+                pointer_click(master, egui::PointerButton::Primary),
+            );
+            let selected = if history {
+                &app.history_selected
+            } else {
+                &app.selected
+            };
+            assert!(selected.contains(&a.id) && selected.contains(&b.id));
+            frame(&mut app, vec![a.clone()], vec![]);
+            frame(
+                &mut app,
+                vec![a.clone()],
+                pointer_click(master, egui::PointerButton::Primary),
+            );
+            let selected = if history {
+                &app.history_selected
+            } else {
+                &app.selected
+            };
+            assert!(!selected.contains(&a.id));
+            assert!(
+                selected.contains(&b.id),
+                "Filtered-out rows must be untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn move_all_ignores_selection_and_requires_explicit_dialog_confirmation() {
+        set_language("en");
+        let dir = tempfile::tempdir().unwrap();
+        let archive = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        let (sender, commands) = mpsc::channel();
+        app.engine.sender = sender;
+        for (name, status) in [
+            ("a.pdf", "ready_to_file"),
+            ("b.pdf", "duplicate"),
+            ("pending.pdf", "queued"),
+        ] {
+            let source = dir.path().join(name);
+            std::fs::write(&source, b"synthetic").unwrap();
+            let mut doc = Document::new(&source, name.into());
+            doc.status = status.into();
+            doc.destinations.push(Destination {
+                directory_id: "fixture".into(),
+                path: archive.path().to_string_lossy().into(),
+                reason: "Synthetic".into(),
+                new_components: vec![],
+            });
+            app.documents.push(doc);
+        }
+        app.selected.insert("unrelated-hidden-selection".into());
+        app.prepare_move_all();
+        assert_eq!(app.plan.len(), 2);
+        assert!(app.selected.contains("unrelated-hidden-selection"));
+        assert!(commands.try_recv().is_err());
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, events| {
+            ctx.run(raw_frame(1100.0, 800.0, events), |ctx| app.plan_window(ctx))
+        };
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        assert!(commands.try_recv().is_err());
+        frame(
+            &mut app,
+            pointer_click(
+                text_position(&output, "Cancel"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert!(app.plan.is_empty());
+        assert!(commands.try_recv().is_err());
+        app.prepare_move_all();
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        frame(
+            &mut app,
+            pointer_click(
+                text_position(&output, "Confirm operations (2)"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert!(matches!(commands.try_recv().unwrap(), Command::File { .. }));
+        assert!(matches!(commands.try_recv().unwrap(), Command::File { .. }));
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]

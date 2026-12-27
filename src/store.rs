@@ -143,6 +143,33 @@ impl Store {
         Ok(())
     }
 
+    /// Forget one retained profile and its conversations/completed journal entries.
+    /// This transaction never opens, changes or deletes the associated PDF.
+    pub fn forget_document(&self, id: &str) -> Result<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let operations: Vec<Operation> = {
+            let mut statement = transaction.prepare("SELECT body FROM operations")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.map(|row| Ok(serde_json::from_str(&row?)?))
+                .collect::<Result<_>>()?
+        };
+        for operation in operations.iter().filter(|op| op.document_id == id) {
+            ensure!(
+                ["completed", "undone", "aborted"].contains(&operation.status.as_str()),
+                "An interrupted filesystem operation must be recovered before forgetting this profile"
+            );
+            transaction.execute("DELETE FROM operations WHERE id=?1", [&operation.id])?;
+        }
+        transaction.execute("DELETE FROM chat_messages WHERE document_id=?1", [id])?;
+        ensure!(
+            transaction.execute("DELETE FROM documents WHERE id=?1", [id])? == 1,
+            "Saved document profile no longer exists"
+        );
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn index_hash(&self, path: &Path, hash: &str) -> Result<()> {
         self.lock()?.execute(
             "INSERT INTO file_hashes(path,hash) VALUES(?1,?2)
@@ -214,6 +241,69 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_history_removes_only_its_profile_chat_and_completed_operations() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("archive.pdf");
+        std::fs::write(&source, b"PDF must remain unchanged")?;
+        let database = dir.path().join("state.db");
+        let store = Store::open(&database)?;
+        let doc = Document::new(&source, "fixture".into());
+        let other = Document::new(&dir.path().join("other.pdf"), "other".into());
+        store.save(&doc)?;
+        store.save(&other)?;
+        store.append_chat_message(&ChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            document_id: doc.id.clone(),
+            role: "user".into(),
+            content: "Synthetic question".into(),
+            created_at: "2026-12-27".into(),
+        })?;
+        store.save_operation(&Operation {
+            id: uuid::Uuid::new_v4().to_string(),
+            document_id: doc.id.clone(),
+            kind: "move".into(),
+            source: "old.pdf".into(),
+            destination: doc.path.clone(),
+            hash: "fixture".into(),
+            status: "completed".into(),
+            timestamp: "2026-12-27".into(),
+        })?;
+        store.forget_document(&doc.id)?;
+        drop(store);
+        let store = Store::open(&database)?;
+        assert!(store.document(&doc.id)?.is_none());
+        assert!(store.chat_messages(&doc.id)?.is_empty());
+        assert!(store.operations()?.is_empty());
+        assert!(store.document(&other.id)?.is_some());
+        assert_eq!(std::fs::read(&source)?, b"PDF must remain unchanged");
+        Ok(())
+    }
+
+    #[test]
+    fn forgetting_an_unresolved_journal_rolls_back_every_removal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("state.db"))?;
+        let doc = Document::new(&dir.path().join("missing.pdf"), "fixture".into());
+        store.save(&doc)?;
+        for status in ["completed", "finalized"] {
+            store.save_operation(&Operation {
+                id: uuid::Uuid::new_v4().to_string(),
+                document_id: doc.id.clone(),
+                kind: "move".into(),
+                source: "old.pdf".into(),
+                destination: doc.path.clone(),
+                hash: "fixture".into(),
+                status: status.into(),
+                timestamp: "2026-12-27".into(),
+            })?;
+        }
+        assert!(store.forget_document(&doc.id).is_err());
+        assert!(store.document(&doc.id)?.is_some());
+        assert_eq!(store.operations()?.len(), 2);
+        Ok(())
+    }
 
     #[test]
     fn persistence_duplicates_and_scan_coverage() -> Result<()> {

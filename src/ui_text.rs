@@ -35,6 +35,43 @@ pub fn tr(text: &str) -> &str {
         "Clear" => ("Auswahl aufheben", "Clear"),
         "Batch file…" => ("Auswahl ablegen…", "Batch file…"),
         "Batch rename…" => ("Auswahl umbenennen…", "Batch rename…"),
+        "Move all…" => ("Alle verschieben…", "Move all…"),
+        "Delete selected…" => ("Auswahl löschen…", "Delete selected…"),
+        "Delete file…" => ("Datei löschen…", "Delete file…"),
+        "Remove history entry…" => ("Verlaufseintrag löschen…", "Remove history entry…"),
+        "Remove history entries?" => ("Verlaufseinträge löschen?", "Remove history entries?"),
+        "Delete inbox files?" => ("Dateien im Posteingang löschen?", "Delete inbox files?"),
+        "Selected entries" => ("Ausgewählte Einträge", "Selected entries"),
+        "Confirm: remove entries only" => (
+            "Bestätigen: nur Einträge löschen",
+            "Confirm: remove entries only",
+        ),
+        "Select or clear all visible rows" => (
+            "Alle sichtbaren Zeilen auswählen oder abwählen",
+            "Select or clear all visible rows",
+        ),
+        "No ready documents are available to move." => (
+            "Es sind keine ablagebereiten Dokumente zum Verschieben vorhanden.",
+            "No ready documents are available to move.",
+        ),
+        "Only ready inbox documents are included. Documents without a destination must be configured before confirmation; other documents remain in the inbox." => {
+            (
+                "Der Plan enthält alle ablagebereiten Dokumente im Posteingang. Fehlende Ziele müssen vor der Bestätigung gewählt werden; andere Dokumente bleiben im Posteingang.",
+                "Only ready inbox documents are included. Documents without a destination must be configured before confirmation; other documents remain in the inbox.",
+            )
+        }
+        "Only the selected database entries, saved OCR, summaries, chats and completed operation history will be removed. The PDF files will NOT be changed or deleted. This cannot be undone." => {
+            (
+                "Nur die ausgewählten Datenbankeinträge mit gespeicherter OCR, Zusammenfassungen, Chats und abgeschlossenen Dateivorgängen werden gelöscht. Die PDF-Dateien werden NICHT verändert oder gelöscht. Dies kann nicht rückgängig gemacht werden.",
+                "Only the selected database entries, saved OCR, summaries, chats and completed operation history will be removed. The PDF files will NOT be changed or deleted. This cannot be undone.",
+            )
+        }
+        "The selected PDFs will be moved from the inbox to the Windows Recycle Bin. Their saved OCR, summaries and chats remain in history. Restore files using the Recycle Bin if needed." => {
+            (
+                "Die ausgewählten PDFs werden aus dem Posteingang in den Windows-Papierkorb verschoben. Gespeicherte OCR, Zusammenfassungen und Chats bleiben im Verlauf erhalten. Bei Bedarf können die Dateien über den Papierkorb wiederhergestellt werden.",
+                "The selected PDFs will be moved from the inbox to the Windows Recycle Bin. Their saved OCR, summaries and chats remain in history. Restore files using the Recycle Bin if needed.",
+            )
+        }
         "All" => ("Alle", "All"),
         "Newest" => ("Neueste zuerst", "Newest"),
         "Oldest" => ("Älteste zuerst", "Oldest"),

@@ -48,6 +48,12 @@ pub enum Command {
     Recycle {
         id: String,
     },
+    DeleteInbox {
+        id: String,
+        path: PathBuf,
+        hash: String,
+    },
+    ForgetHistory(String),
     Test(PathBuf),
     TestWithConfig {
         path: PathBuf,
@@ -722,6 +728,43 @@ impl Worker {
         Ok(())
     }
 
+    fn delete_inbox(
+        &self,
+        id: &str,
+        confirmed_path: &Path,
+        confirmed_hash: &str,
+        recycle: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        let mut doc = self.find(id)?;
+        ensure!(
+            Path::new(&doc.path) == confirmed_path && doc.current_hash == confirmed_hash,
+            "Document changed since the deletion dialog was opened; review it again"
+        );
+        self.ensure_inbox_document(&doc)?;
+        self.ensure_no_pending_operations(id)?;
+        self.check_source(&doc)?;
+        // Only the confirmed inbox file is recycled. Retain its OCR/profile in history.
+        recycle(confirmed_path)?;
+        doc.status = "deleted".into();
+        doc.error = None;
+        self.store.remove_hash(confirmed_path)?;
+        self.store.save(&doc)
+    }
+
+    fn forget_history(&self, id: &str) -> Result<()> {
+        let doc = self.find(id)?;
+        self.ensure_no_pending_operations(id)?;
+        ensure!(
+            !self.inbox_files().iter().any(|path| {
+                Path::new(&doc.path)
+                    .canonicalize()
+                    .is_ok_and(|current| current == *path)
+            }),
+            "This document is currently in the inbox; history removal does not delete inbox files"
+        );
+        self.store.forget_document(id)
+    }
+
     fn process_with_backends(
         &mut self,
         doc: &mut Document,
@@ -1345,6 +1388,12 @@ impl Worker {
                 self.store.remove_hash(Path::new(&doc.path))?;
                 self.store.save(&doc)?;
             }
+            Command::DeleteInbox { id, path, hash } => {
+                self.delete_inbox(&id, &path, &hash, |path| {
+                    trash::delete(path).context("Move inbox PDF to the Windows Recycle Bin")
+                })?;
+            }
+            Command::ForgetHistory(id) => self.forget_history(&id)?,
             Command::Test(path) => {
                 self.test_with_config(&path, self.config.clone())?;
             }
@@ -1786,6 +1835,67 @@ mod tests {
             signature.2 = Instant::now() - Duration::from_secs(2);
         }
         worker.reconcile()
+    }
+
+    #[test]
+    fn inbox_deletion_rechecks_confirmation_and_retains_saved_profile() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        let source = worker.config.inbox.path.join("delete.pdf");
+        fs::write(&source, pdf_bytes('D'))?;
+        discover(&mut worker)?;
+        let doc = worker.store.documents()?.remove(0);
+        assert!(
+            worker
+                .delete_inbox(
+                    &doc.id,
+                    Path::new("other.pdf"),
+                    &doc.current_hash,
+                    |_| panic!("Stale confirmation must not delete")
+                )
+                .is_err()
+        );
+        fs::write(&source, pdf_bytes('E'))?;
+        assert!(
+            worker
+                .delete_inbox(
+                    &doc.id,
+                    Path::new(&doc.path),
+                    &doc.current_hash,
+                    |_| panic!("Changed bytes must not be deleted")
+                )
+                .is_err()
+        );
+        fs::write(&source, pdf_bytes('D'))?;
+        worker.delete_inbox(&doc.id, Path::new(&doc.path), &doc.current_hash, |path| {
+            // Injected recycler operates only on this synthetic fixture.
+            fs::remove_file(path)?;
+            Ok(())
+        })?;
+        assert!(!source.exists());
+        assert_eq!(worker.find(&doc.id)?.status, "deleted");
+        discover(&mut worker)?;
+        assert!(worker.store.document(&doc.id)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn forgetting_history_refuses_live_inbox_files_and_never_touches_archived_bytes() -> Result<()>
+    {
+        let (_temporary, mut worker) = worker()?;
+        let source = worker.config.inbox.path.join("keep.pdf");
+        fs::write(&source, pdf_bytes('K'))?;
+        discover(&mut worker)?;
+        let mut doc = worker.store.documents()?.remove(0);
+        assert!(worker.forget_history(&doc.id).is_err());
+        let destination = worker.config.archive.roots[0].join("keep.pdf");
+        fs::rename(&source, &destination)?;
+        doc.path = destination.to_string_lossy().into();
+        doc.status = "filed".into();
+        worker.store.save(&doc)?;
+        worker.forget_history(&doc.id)?;
+        assert!(worker.store.document(&doc.id)?.is_none());
+        assert_eq!(fs::read(&destination)?, pdf_bytes('K'));
+        Ok(())
     }
 
     #[test]
