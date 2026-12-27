@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub fn run(app_dir: PathBuf, config: Config, engine: EngineHandle) -> Result<()> {
@@ -322,6 +322,8 @@ struct App {
     zoom: f32,
     fit: usize,
     preview_key: Option<(PathBuf, usize, u32)>,
+    preview_loaded: Option<(PathBuf, usize, u32)>,
+    preview_target: Option<((PathBuf, usize, u32), Instant)>,
     preview_image: Option<egui::TextureHandle>,
     preview_pending: bool,
     exit_requested: bool,
@@ -430,6 +432,8 @@ impl App {
             zoom: 1.0,
             fit: 1,
             preview_key: None,
+            preview_loaded: None,
+            preview_target: None,
             preview_image: None,
             preview_pending: false,
             exit_requested: false,
@@ -628,24 +632,25 @@ impl App {
                     zoom,
                     image,
                 } => {
-                    if self.preview_key.as_ref().is_some_and(|key| {
-                        key.0 == path && key.1 == page && key.2 == (zoom * 10.0).round() as u32
-                    }) {
+                    let key = (path.clone(), page, (zoom * 10.0).round() as u32);
+                    if self.preview_key.as_ref() == Some(&key) {
                         self.preview_pending = false;
-                        match image::open(&image) {
-                            Ok(image) => {
-                                let image = image.into_rgba8();
-                                let size = [image.width() as usize, image.height() as usize];
-                                let pixels =
-                                    egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
-                                self.preview_image = Some(ctx.load_texture(
-                                    "pdf-page",
-                                    pixels,
-                                    egui::TextureOptions::LINEAR,
-                                ));
-                            }
-                            Err(error) => self.errors.push(format!("Cannot load preview: {error}")),
-                        }
+                    }
+                    let current_page = self
+                        .current_document()
+                        .is_some_and(|doc| Path::new(&doc.path) == path && self.page + 1 == page);
+                    let improves_image = self.preview_loaded.as_ref().is_none_or(|loaded| {
+                        loaded.0 != path || loaded.1 != page || loaded.2 <= key.2
+                    }) || self.preview_image.is_none();
+                    if current_page && improves_image {
+                        let size = [image.width() as usize, image.height() as usize];
+                        let pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+                        self.preview_image = Some(ctx.load_texture(
+                            "pdf-page",
+                            pixels,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                        self.preview_loaded = Some(key);
                     }
                 }
                 Event::Finished => {
@@ -1775,53 +1780,93 @@ impl App {
             .iter()
             .find(|p| p.number == self.page + 1)
             .map(|p| egui::vec2(p.width, p.height))
+            .or_else(|| {
+                self.preview_loaded
+                    .as_ref()
+                    .filter(|loaded| Path::new(&doc.path) == loaded.0 && self.page + 1 == loaded.1)
+                    .and_then(|loaded| {
+                        self.preview_image
+                            .as_ref()
+                            .map(|texture| texture.size_vec2() / (loaded.2 as f32 / 10.0))
+                    })
+            })
             .unwrap_or(egui::vec2(595.0, 842.0));
         let available = ui.available_size();
-        let display_scale = match self.fit {
+        let fit_scale = match self.fit {
             1 => available.x / page_size.x,
             2 => (available.x / page_size.x).min(available.y / page_size.y),
             _ => 1.0,
         }
-        .max(0.01)
-            * self.zoom;
-        let render_scale = (display_scale * ctx.pixels_per_point() * 1.5).clamp(2.0, 6.0);
+        .max(0.01);
+        let display_zoom =
+            ctx.animate_value_with_time(egui::Id::new(("pdf-zoom", &doc.id)), self.zoom, 0.10);
+        let display_scale = fit_scale * display_zoom;
+        // Bound both PNG decoding and texture upload costs on very large pages.
+        let max_scale = (8_000_000.0 / (page_size.x * page_size.y)).sqrt().min(6.0);
+        let render_scale = (fit_scale * self.zoom * ctx.pixels_per_point() * 1.25)
+            .max(1.0)
+            .min(max_scale);
         let key = (
             PathBuf::from(&doc.path),
             self.page + 1,
-            ((render_scale * 4.0).ceil() * 2.5) as u32,
+            ((render_scale * 2.0).floor() * 5.0).max(5.0) as u32,
         );
-        if self.preview_key.as_ref() != Some(&key) {
-            self.preview_key = Some(key.clone());
+        if self
+            .preview_target
+            .as_ref()
+            .is_none_or(|(target, _)| target != &key)
+        {
+            self.preview_target = Some((key.clone(), Instant::now()));
+        }
+        let same_page = self.preview_image.is_some()
+            && self
+                .preview_loaded
+                .as_ref()
+                .is_some_and(|loaded| loaded.0 == key.0 && loaded.1 == key.1);
+        if !same_page {
             self.preview_image = None;
+            self.preview_loaded = None;
+        }
+        let sharp_enough = same_page
+            && self
+                .preview_loaded
+                .as_ref()
+                .is_some_and(|loaded| loaded.2 >= key.2);
+        let same_requested_page = self
+            .preview_key
+            .as_ref()
+            .is_some_and(|request| request.0 == key.0 && request.1 == key.1);
+        let settled =
+            self.preview_target.as_ref().unwrap().1.elapsed() >= Duration::from_millis(180);
+        if !sharp_enough
+            && self.preview_key.as_ref() != Some(&key)
+            && ((!same_page && !same_requested_page) || settled)
+        {
+            self.preview_key = Some(key.clone());
             self.preview_pending = true;
             self.send(Command::Preview {
-                path: key.0,
+                path: key.0.clone(),
                 page: key.1,
                 zoom: key.2 as f32 / 10.0,
             });
         }
-        if self.preview_pending {
+        if !sharp_enough && self.preview_key.as_ref() != Some(&key) {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+        if self.preview_pending && self.preview_image.is_none() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(tr("Rendering page…"));
             });
         }
         if let Some(texture) = &self.preview_image {
-            let native = texture.size_vec2() / (key.2 as f32 / 10.0);
-            let available = ui.available_size();
-            let scale = match self.fit {
-                1 => (available.x / native.x).max(0.01),
-                2 => (available.x / native.x)
-                    .min(available.y / native.y)
-                    .max(0.01),
-                _ => 1.0,
-            } * self.zoom;
             egui::ScrollArea::both()
                 .id_salt("pdf-scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let response =
-                        ui.add(egui::Image::new(texture).fit_to_exact_size(native * scale));
+                    let response = ui.add(
+                        egui::Image::new(texture).fit_to_exact_size(page_size * display_scale),
+                    );
                     let pages = if doc.corrected_pages.is_empty() {
                         &doc.pages
                     } else {
@@ -3434,6 +3479,8 @@ mod tests {
             zoom: 1.0,
             fit: 1,
             preview_key: None,
+            preview_loaded: None,
+            preview_target: None,
             preview_image: None,
             preview_pending: false,
             exit_requested: false,
@@ -3871,6 +3918,134 @@ mod tests {
             assert_eq!(image.size, [size as usize, size as usize]);
             assert!(image.pixels.iter().any(|pixel| pixel.a() > 0));
         }
+    }
+
+    #[test]
+    fn zoom_keeps_the_texture_visible_and_debounces_sharper_background_renders() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        let (sender, commands) = mpsc::channel();
+        app.engine.sender = sender;
+        let mut doc = Document::new(&dir.path().join("zoom.pdf"), "fixture".into());
+        doc.pages = vec![crate::model::OcrPage {
+            number: 1,
+            width: 100.0,
+            height: 140.0,
+            ..Default::default()
+        }];
+        app.focused = Some(doc.id.clone());
+        app.documents.push(doc.clone());
+        app.fit = 0;
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "fixture",
+            egui::ColorImage::filled([100, 140], egui::Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        app.preview_image = Some(texture.clone());
+        app.preview_loaded = Some((PathBuf::from(&doc.path), 1, 10));
+        app.preview_key = app.preview_loaded.clone();
+        let frame = |app: &mut App| {
+            ctx.run(raw_frame(900.0, 700.0, vec![]), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.preview(ui, ctx));
+            })
+        };
+        for zoom in [1.5, 1.8, 2.0] {
+            app.zoom = zoom;
+            let output = frame(&mut app);
+            assert_eq!(app.preview_image.as_ref().unwrap().id(), texture.id());
+            assert!(
+                ctx.tessellate(output.shapes, output.pixels_per_point)
+                    .iter()
+                    .any(|primitive| matches!(&primitive.primitive,
+                egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == texture.id())),
+                "Existing page must be painted on every zoom frame"
+            );
+            assert!(
+                commands.try_recv().is_err(),
+                "Do not render every wheel/slider step"
+            );
+        }
+        app.preview_target.as_mut().unwrap().1 = Instant::now() - Duration::from_millis(250);
+        frame(&mut app);
+        assert!(
+            matches!(commands.try_recv().unwrap(), Command::Preview { page: 1, zoom, .. } if zoom == 2.5)
+        );
+        assert!(app.preview_pending);
+        assert_eq!(app.preview_image.as_ref().unwrap().id(), texture.id());
+        frame(&mut app);
+        assert!(
+            commands.try_recv().is_err(),
+            "Only one request per settled target"
+        );
+        // A sharper cached image also covers zooming back out without any new render.
+        app.preview_loaded.as_mut().unwrap().2 = 30;
+        app.zoom = 0.5;
+        frame(&mut app);
+        assert!(commands.try_recv().is_err());
+        assert!(app.preview_image.is_some());
+    }
+
+    #[test]
+    fn in_flight_preview_results_improve_current_page_without_showing_an_old_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        let mut doc = Document::new(&dir.path().join("current.pdf"), "fixture".into());
+        doc.pages = (1..=2)
+            .map(|number| crate::model::OcrPage {
+                number,
+                width: 100.0,
+                height: 140.0,
+                ..Default::default()
+            })
+            .collect();
+        app.focused = Some(doc.id.clone());
+        app.documents.push(doc.clone());
+        let path = PathBuf::from(&doc.path);
+        app.preview_key = Some((path.clone(), 1, 30));
+        app.preview_pending = true;
+        let (events, receiver) = mpsc::channel();
+        app.engine.receiver = receiver;
+        let ctx = egui::Context::default();
+        let result = |path, page, zoom| Event::PreviewReady {
+            path,
+            page,
+            zoom,
+            image: image::RgbaImage::from_pixel(100, 140, image::Rgba([255, 255, 255, 255])),
+        };
+        events.send(result(path.clone(), 1, 1.0)).unwrap();
+        app.drain(&ctx);
+        assert!(
+            app.preview_image.is_some(),
+            "An earlier useful render should already be visible"
+        );
+        assert!(
+            app.preview_pending,
+            "The sharper requested render is still running"
+        );
+        events.send(result(path.clone(), 1, 3.0)).unwrap();
+        app.drain(&ctx);
+        assert!(!app.preview_pending);
+        let sharp_id = app.preview_image.as_ref().unwrap().id();
+        events.send(result(path.clone(), 1, 1.0)).unwrap();
+        events
+            .send(result(PathBuf::from("other.pdf"), 1, 6.0))
+            .unwrap();
+        events.send(result(path.clone(), 2, 6.0)).unwrap();
+        app.drain(&ctx);
+        assert_eq!(
+            app.preview_image.as_ref().unwrap().id(),
+            sharp_id,
+            "Ignore stale/lower-resolution results"
+        );
+        app.page = 1;
+        let _ = ctx.run(raw_frame(900.0, 700.0, vec![]), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.preview(ui, ctx));
+        });
+        assert!(
+            app.preview_image.is_none(),
+            "Never show page one under the page-two controls"
+        );
     }
 
     #[test]

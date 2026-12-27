@@ -107,7 +107,7 @@ pub enum Event {
         path: PathBuf,
         page: usize,
         zoom: f32,
-        image: PathBuf,
+        image: image::RgbaImage,
     },
     Finished,
 }
@@ -132,15 +132,18 @@ pub fn spawn(app_dir: PathBuf, config: Config) -> Result<EngineHandle> {
             let pdf = PortablePdf::new(&preview_dir);
             let _cancellation =
                 CancellationBridge::new(stop_router.clone(), vec![pdf.cancellation_handle()]);
-            for (path, page, zoom) in preview_rx {
+            while let Ok(request) = preview_rx.recv() {
+                let (path, page, zoom) = newest_preview_request(request, &preview_rx);
                 if stop_router.load(Ordering::Relaxed) {
                     break;
                 }
-                let result = (|| -> Result<PathBuf> {
+                let result = (|| -> Result<image::RgbaImage> {
                     let dir = preview_dir.join("work").join("preview");
                     std::fs::create_dir_all(&dir)?;
                     let output = dir.join(format!("{}.png", uuid::Uuid::new_v4()));
                     pdf.preview(&path, page, zoom, &output)?;
+                    // PNG decoding is expensive; never do it on the GUI thread.
+                    let image = image::open(&output)?.into_rgba8();
                     let mut old: Vec<_> = std::fs::read_dir(&dir)?
                         .filter_map(Result::ok)
                         .filter(|e| e.path().extension().is_some_and(|x| x == "png"))
@@ -152,7 +155,7 @@ pub fn spawn(app_dir: PathBuf, config: Config) -> Result<EngineHandle> {
                             let _ = std::fs::remove_file(entry.path());
                         }
                     }
-                    Ok(output)
+                    Ok(image)
                 })();
                 match result {
                     Ok(image) => {
@@ -235,6 +238,15 @@ pub fn spawn(app_dir: PathBuf, config: Config) -> Result<EngineHandle> {
             let _ = worker.events.send(Event::Finished);
         })?;
     Ok(EngineHandle { sender, receiver })
+}
+
+type PreviewRequest = (PathBuf, usize, f32);
+
+fn newest_preview_request(
+    initial: PreviewRequest,
+    receiver: &Receiver<PreviewRequest>,
+) -> PreviewRequest {
+    receiver.try_iter().last().unwrap_or(initial)
 }
 
 struct Worker {
@@ -1607,6 +1619,18 @@ mod tests {
     use super::*;
     use crate::model::{Metadata, OcrLine, OcrPage};
     use std::{fs, sync::atomic::AtomicUsize};
+
+    #[test]
+    fn preview_queue_renders_only_the_newest_waiting_request() {
+        let (sender, receiver) = mpsc::channel();
+        let first = (PathBuf::from("first.pdf"), 1, 1.0);
+        sender.send((PathBuf::from("first.pdf"), 1, 2.0)).unwrap();
+        sender.send((PathBuf::from("last.pdf"), 3, 3.5)).unwrap();
+        let latest = newest_preview_request(first, &receiver);
+        assert_eq!(latest, (PathBuf::from("last.pdf"), 3, 3.5));
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(newest_preview_request(latest.clone(), &receiver), latest);
+    }
 
     fn pdf_bytes(marker: char) -> Vec<u8> {
         let mut bytes = b"%PDF-1.4\n".to_vec();

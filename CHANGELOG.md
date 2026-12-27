@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1 — Continuous GPU preview zoom
+
+- Keep the current PDF texture visible and scale it immediately with a short smooth transition.
+- Debounce sharper renders until zoom settles; reuse sharper textures when zooming out.
+- Decode PNGs off the GUI thread and coalesce queued preview requests to the latest target.
+- Cap render pixel budgets and accept useful in-flight results only for the current page; never show an old document on page switches.
+
 ## 0.4.0 — Confirmed table deletion and batch actions
 
 - Add confirmed inbox-file recycling and separate database-only removal of history profiles, including batch deletion.
