@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.4 — Release moved PDFs
+
+- Finalize Windows transfers with an atomic no-replace rename, consuming the temporary name rather than leaving a hardlink alias.
+- Read PDF worker inputs as detached snapshots so preview/OCR never hold source PDFs open.
+- Verify moved destinations can immediately be edited and deleted while retaining their database profiles.
+
 ## 0.2.3 — Project release discipline
 
 - Persist project-specific versioning, verification, commit and push rules in AGENTS.md.

@@ -72,6 +72,15 @@ class WorkerTests(unittest.TestCase):
             "lines": [{"id": "p1-b1-p1-l1", "text": text, "bbox": [20, 40, 350, 80]}],
         }]
 
+    def test_loaded_pdf_does_not_lock_source(self):
+        _, document = WORKER.load_pdf(self.request)
+        try:
+            self.source.write_bytes(b"externally edited")
+            self.source.unlink()
+            self.assertGreater(len(document[0].get_pixmap().samples), 0)
+        finally:
+            document.close()
+
     def test_preview_png_and_fresh_ocr(self):
         preview = self.invoke("preview", page=1, zoom=1.0)
         self.assertTrue(preview["ok"], preview)

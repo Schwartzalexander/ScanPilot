@@ -196,12 +196,38 @@ fn transfer_document(
     );
     stage(store, &mut operation, "copied")?;
     destination_free(&destination)?;
-    // Unlike rename(), hard_link() never replaces an existing destination on Windows or Unix.
-    // Both names are on the destination volume; cross-volume moves use this same safe path.
-    fs::hard_link(&temporary, &destination)
+    finalize_no_clobber(&temporary, &destination)
         .context("Atomic no-clobber finalization failed; source retained")?;
     stage(store, &mut operation, "finalized")?;
     finish(store, &mut operation, doc)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn finalize_no_clobber(temporary: &Path, destination: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(source: *const u16, destination: *const u16, flags: u32) -> i32;
+    }
+    let source: Vec<_> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
+    let target: Vec<_> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    // WRITE_THROUGH, deliberately without REPLACE_EXISTING. Same-volume rename
+    // consumes the staging name and leaves no hardlink alias behind.
+    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 8) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn finalize_no_clobber(temporary: &Path, destination: &Path) -> Result<()> {
+    fs::hard_link(temporary, destination)?;
+    fs::remove_file(temporary)?;
     Ok(())
 }
 
@@ -551,6 +577,22 @@ mod tests {
         );
         assert!(Path::new(&document.path).exists());
         assert!(store.operations()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn completed_move_leaves_only_editable_deletable_destination() -> Result<()> {
+        let (directory, store, mut document) = fixture()?;
+        let archive = directory.path().join("archive");
+        fs::create_dir(&archive)?;
+        let destination = archive.join("filed.pdf");
+        move_document(&store, &mut document, &destination, "move")?;
+        assert_eq!(fs::read_dir(&archive)?.count(), 1);
+        assert!(!Path::new(&store.operations()?[0].source).exists());
+        fs::write(&destination, b"edited outside ScanPilot")?;
+        fs::remove_file(&destination)?;
+        assert_eq!(fs::read_dir(&archive)?.count(), 0);
+        assert!(store.document(&document.id)?.is_some());
         Ok(())
     }
 
