@@ -23,6 +23,11 @@ cargo test
 Default deployment: `D:\Cloud\OneDrive\Temp\Tools\ScanPilot`. The deployed
 `build-and-copy.ps1` rebuilds from this repository and updates the portable bundle.
 Existing `config.toml`, `state.db` and edited prompts are preserved.
+The update script force-stops running ScanPilot instances and their child processes
+before building and again before deployment, then starts the updated executable
+with its window open after successful completion. Failed builds or deployments do
+not start the application. Forced termination can interrupt document processing;
+exit safely first if you want to avoid that interruption.
 
 ## First launch
 

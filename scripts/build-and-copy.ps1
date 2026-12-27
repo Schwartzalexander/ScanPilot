@@ -15,10 +15,24 @@ if (-not (Test-Path -LiteralPath (Join-Path $ProjectDirectory 'Cargo.toml'))) {
 if ($CreateZip -and -not $AcknowledgeAgpl) {
     throw 'The PDF runtime is AGPL-3.0, not MIT-only. Read THIRD-PARTY-NOTICES.md and pass -AcknowledgeAgpl only when authorized to distribute a compliant combined application.'
 }
-# Never force-kill: an active filesystem operation must reach its safe checkpoint.
-$running = Get-Process -Name ScanPilot,scanpilot -ErrorAction SilentlyContinue
-if ($running) { throw 'Exit ScanPilot using its tray menu before upgrading. No process was terminated.' }
 $cargo = (Get-Command cargo.exe -ErrorAction Stop).Source
+function Stop-ScanPilotInstances {
+    # Explicitly requested update behavior: kill only ScanPilot process trees,
+    # including their PDF/OCR workers, and wait before replacing application files.
+    $running = @(Get-Process -Name ScanPilot -ErrorAction SilentlyContinue | Sort-Object Id -Unique)
+    foreach ($instance in $running) {
+        $instance.Refresh()
+        if ($instance.HasExited) { continue }
+        Write-Warning "Force-stopping ScanPilot PID $($instance.Id) and its child processes. Active document processing may be interrupted."
+        $killer = Start-Process -FilePath (Join-Path $env:WINDIR 'System32\taskkill.exe') `
+            -ArgumentList @('/PID', $instance.Id.ToString(), '/T', '/F') `
+            -NoNewWindow -Wait -PassThru
+        if (-not $instance.WaitForExit(15000)) {
+            throw "Could not stop ScanPilot PID $($instance.Id) (taskkill exit $($killer.ExitCode)). Deployment cancelled."
+        }
+    }
+}
+Stop-ScanPilotInstances
 function Invoke-Cargo {
     param([string[]]$Arguments, [switch]$Capture)
     $logDirectory = Join-Path $ProjectDirectory 'target\build-logs'
@@ -54,6 +68,8 @@ try {
     foreach ($required in @('python\python.exe', 'tesseract\tesseract.exe', 'tesseract\tessdata\deu.traineddata', 'tesseract\tessdata\eng.traineddata')) {
         if (-not (Test-Path -LiteralPath (Join-Path $ProjectDirectory "resources\$required"))) { throw "Runtime missing: $required" }
     }
+    # Also stop instances opened while the build was running.
+    Stop-ScanPilotInstances
     New-Item -ItemType Directory -Path $DestinationDirectory -Force | Out-Null
     # Copy only application-owned files. No wildcard/mirror at the portable root.
     # config.toml, state.db (including WAL), prompts, logs and temp are untouched.
@@ -143,3 +159,11 @@ try {
     }
     Write-Host "Build verified and deployed to $DestinationDirectory. Existing configuration and state preserved."
 } finally { Pop-Location }
+# This is deliberately outside finally: failed builds/deployments must not
+# launch a stale or partially updated application. --open overrides tray startup.
+$application = Start-Process -FilePath (Join-Path $DestinationDirectory 'ScanPilot.exe') `
+    -ArgumentList @('--open') -WorkingDirectory $DestinationDirectory -PassThru
+if ($application.WaitForExit(1500) -and $application.ExitCode -ne 0) {
+    throw "ScanPilot failed to start (exit $($application.ExitCode))."
+}
+Write-Host "ScanPilot started from $DestinationDirectory (PID $($application.Id))."

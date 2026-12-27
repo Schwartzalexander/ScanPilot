@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.3 — Automatic update restart
+
+- Force-stop running ScanPilot process trees before building and again before deployment.
+- Start the deployed application with --open only after the entire build/copy/package operation succeeds.
+- Preserve configuration, database and edited prompts; warn that forced termination may interrupt active processing.
+
 ## 0.4.2 — Explain disabled move buttons
 
 - Show disabled-hover tooltips with all active blockers: processing state, error recovery, missing destination, missing new-folder approval or application shutdown.
