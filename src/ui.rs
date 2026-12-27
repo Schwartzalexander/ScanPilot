@@ -97,6 +97,28 @@ struct SummaryWindow {
 }
 
 #[derive(Default)]
+struct MetadataWindow {
+    open: bool,
+    title: String,
+    text: String,
+}
+
+impl MetadataWindow {
+    fn update(&mut self, doc: &Document) -> bool {
+        let title = document_window_title(doc);
+        let text = doc
+            .metadata
+            .as_ref()
+            .map(|metadata| serde_json::to_string_pretty(metadata).unwrap_or_default())
+            .unwrap_or_default();
+        let changed = self.title != title || self.text != text;
+        self.title = title;
+        self.text = text;
+        changed
+    }
+}
+
+#[derive(Default)]
 struct ChatWindow {
     open: bool,
     title: String,
@@ -370,6 +392,7 @@ struct App {
     screenshot_frames: usize,
     screenshot_requested: bool,
     summary_windows: HashMap<String, Arc<Mutex<SummaryWindow>>>,
+    metadata_windows: HashMap<String, Arc<Mutex<MetadataWindow>>>,
     chat_windows: HashMap<String, Arc<Mutex<ChatWindow>>>,
     windows_stopping: Arc<AtomicBool>,
     startup_windows: StartupWindows,
@@ -488,6 +511,7 @@ impl App {
             screenshot_frames: 0,
             screenshot_requested: false,
             summary_windows: HashMap::new(),
+            metadata_windows: HashMap::new(),
             chat_windows: HashMap::new(),
             windows_stopping: Arc::new(AtomicBool::new(false)),
             startup_windows,
@@ -565,6 +589,15 @@ impl App {
                         .retain(|id| self.documents.iter().any(|d| &d.id == id));
                     self.summary_windows
                         .retain(|id, _| self.documents.iter().any(|d| &d.id == id));
+                    self.metadata_windows
+                        .retain(|id, _| self.documents.iter().any(|d| &d.id == id));
+                    for doc in &self.documents {
+                        if let Some(window) = self.metadata_windows.get(&doc.id)
+                            && window.lock().unwrap_or_else(|e| e.into_inner()).update(doc)
+                        {
+                            ctx.request_repaint_of(document_window_id("metadata", &doc.id));
+                        }
+                    }
                     self.chat_windows
                         .retain(|id, _| self.documents.iter().any(|d| &d.id == id));
                     if self
@@ -936,6 +969,21 @@ impl App {
         });
     }
 
+    fn open_metadata(&mut self, ctx: &egui::Context, doc: &Document) {
+        if self.exit_started {
+            return;
+        }
+        let window = self.metadata_windows.entry(doc.id.clone()).or_default();
+        let mut state = window.lock().unwrap_or_else(|error| error.into_inner());
+        state.update(doc);
+        state.open = true;
+        drop(state);
+        ctx.send_viewport_cmd_to(
+            document_window_id("metadata", &doc.id),
+            egui::ViewportCommand::Focus,
+        );
+    }
+
     fn open_summary(&mut self, ctx: &egui::Context, doc: &Document) {
         let window = self
             .summary_windows
@@ -1106,12 +1154,10 @@ impl App {
             self.ocr_dialog = Some(doc.clone());
             ui.close();
         }
-        ui.menu_button(tr("Structured metadata"), |ui| {
-            readonly_text(
-                ui,
-                &serde_json::to_string_pretty(&doc.metadata).unwrap_or_default(),
-            );
-        });
+        if ui.button(tr("Structured metadata")).clicked() {
+            self.open_metadata(ui.ctx(), doc);
+            ui.close();
+        }
         if self.view == View::History || self.view == View::Inbox {
             ui.separator();
             let history = self.view == View::History;
@@ -1193,6 +1239,33 @@ impl App {
 
     fn document_windows(&self, ctx: &egui::Context) {
         let language = self.config.general.language.clone();
+        for (id, shared) in &self.metadata_windows {
+            let state = shared.lock().unwrap_or_else(|error| error.into_inner());
+            if !state.open {
+                continue;
+            }
+            let title = format!("{} – {}", tr("Structured metadata"), state.title);
+            drop(state);
+            let shared = shared.clone();
+            let language = language.clone();
+            ctx.show_viewport_deferred(
+                document_window_id("metadata", id),
+                egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([760.0, 620.0])
+                    .with_min_inner_size([360.0, 240.0]),
+                move |ctx, _| {
+                    set_language(&language);
+                    let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
+                    if ctx.input(|input| input.viewport().close_requested()) {
+                        state.open = false;
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        return;
+                    }
+                    metadata_window_contents(ctx, &state);
+                },
+            );
+        }
         for (id, shared) in &self.summary_windows {
             if let Some(doc) = self.documents.iter().find(|doc| &doc.id == id) {
                 let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -3081,6 +3154,39 @@ fn summary_area(ui: &mut egui::Ui, title: &str, text: &str) {
     });
 }
 
+fn metadata_window_contents(ctx: &egui::Context, state: &MetadataWindow) {
+    egui::TopBottomPanel::top("metadata-header").show(ctx, |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add_enabled(!state.text.is_empty(), egui::Button::new(tr("Copy")))
+                .clicked()
+            {
+                ctx.copy_text(state.text.clone());
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(&state.title).heading()).truncate());
+            });
+        });
+    });
+    egui::CentralPanel::default().show(ctx, |ui| {
+        if state.text.is_empty() {
+            ui.label(tr("No saved metadata available."));
+            return;
+        }
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut text = state.text.as_str();
+                ui.add(
+                    egui::TextEdit::multiline(&mut text)
+                        .code_editor()
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(20),
+                );
+            });
+    });
+}
+
 /// Keep the scan authoritative; transparent, selectable OCR follows its page geometry.
 fn pdf_text_layer(ui: &mut egui::Ui, page: &crate::model::OcrPage, rect: egui::Rect) {
     if page.width <= 0.0 || page.height <= 0.0 {
@@ -3528,6 +3634,7 @@ mod tests {
             screenshot_frames: 0,
             screenshot_requested: false,
             summary_windows: HashMap::new(),
+            metadata_windows: HashMap::new(),
             chat_windows: HashMap::new(),
             windows_stopping: Arc::new(AtomicBool::new(false)),
             startup_windows: StartupWindows::default(),
@@ -3949,6 +4056,162 @@ mod tests {
             assert_eq!(image.size, [size as usize, size as usize]);
             assert!(image.pixels.iter().any(|pixel| pixel.a() > 0));
         }
+    }
+
+    #[test]
+    fn metadata_header_copies_exact_json_from_a_readonly_display() {
+        set_language("en");
+        let mut doc = Document::new(Path::new("Missing.pdf"), "fixture".into());
+        doc.metadata = Some(crate::model::Metadata {
+            sender: Some("Synthetic sender".into()),
+            reference: Some("ABC-123".into()),
+            ..Default::default()
+        });
+        let mut state = MetadataWindow::default();
+        state.update(&doc);
+        let expected = serde_json::to_string_pretty(doc.metadata.as_ref().unwrap()).unwrap();
+        assert_eq!(state.text, expected);
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            ctx.run(raw_frame(760.0, 620.0, events), |ctx| {
+                metadata_window_contents(ctx, &state)
+            })
+        };
+        frame(vec![]);
+        let output = frame(vec![]);
+        let copy = text_position(&output, "Copy");
+        assert!(
+            copy.x > 650.0 && copy.y < 60.0,
+            "Copy belongs at the top-right"
+        );
+        let body = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text)
+                    if text.galley.text().contains("Synthetic sender") =>
+                {
+                    Some(text.pos)
+                }
+                _ => None,
+            })
+            .expect("JSON values should be visible");
+        assert!(body.y > copy.y, "Header must not cover the JSON");
+        let output = frame(pointer_click(copy, egui::PointerButton::Primary));
+        assert!(output.platform_output.commands.iter().any(
+            |command| matches!(command, egui::OutputCommand::CopyText(text) if text == &expected)
+        ));
+        frame(vec![egui::Event::Text(
+            "must not change stored metadata".into(),
+        )]);
+        assert_eq!(state.text, expected);
+    }
+
+    #[test]
+    fn metadata_menu_opens_a_document_scoped_native_window_without_pdf_or_worker_access() {
+        set_language("en");
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        app.config.general.language = "en".into();
+        let (sender, commands) = mpsc::channel();
+        app.engine.sender = sender;
+        let mut doc = Document::new(&dir.path().join("Missing.pdf"), "fixture".into());
+        doc.metadata = Some(crate::model::Metadata {
+            sender: Some("Saved sender".into()),
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let frame = |app: &mut App, events| {
+            ctx.run(raw_frame(1000.0, 900.0, events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.document_menu(ui, &doc));
+                app.document_windows(ctx);
+            })
+        };
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        frame(
+            &mut app,
+            pointer_click(
+                text_position(&output, "Structured metadata"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        let output = frame(&mut app, vec![]);
+        let id = document_window_id("metadata", &doc.id);
+        let viewport = output
+            .viewport_output
+            .get(&id)
+            .expect("A separate viewport must be created");
+        assert!(viewport.viewport_ui_cb.is_some());
+        assert!(
+            viewport
+                .builder
+                .title
+                .as_ref()
+                .unwrap()
+                .contains("Structured metadata")
+        );
+        assert_ne!(id, document_window_id("summary", &doc.id));
+        assert_eq!(app.metadata_windows.len(), 1);
+        let original = app.metadata_windows[&doc.id].clone();
+        original.lock().unwrap().open = false;
+        app.open_metadata(&ctx, &doc);
+        assert!(Arc::ptr_eq(&original, &app.metadata_windows[&doc.id]));
+        assert!(original.lock().unwrap().open);
+        assert!(
+            commands.try_recv().is_err(),
+            "Metadata must never open the PDF or invoke the worker"
+        );
+    }
+
+    #[test]
+    fn metadata_windows_follow_profile_updates_and_close_when_profiles_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        let doc = Document::new(&dir.path().join("Missing.pdf"), "fixture".into());
+        let ctx = egui::Context::default();
+        app.open_metadata(&ctx, &doc);
+        assert!(
+            app.metadata_windows[&doc.id]
+                .lock()
+                .unwrap()
+                .text
+                .is_empty()
+        );
+        let (events, receiver) = mpsc::channel();
+        app.engine.receiver = receiver;
+        let mut updated = doc.clone();
+        updated.metadata = Some(crate::model::Metadata {
+            reference: Some("Updated reference".into()),
+            ..Default::default()
+        });
+        events
+            .send(Event::Snapshot {
+                documents: vec![updated],
+                operations: vec![],
+                directories: 0,
+                paused: false,
+            })
+            .unwrap();
+        app.drain(&ctx);
+        assert!(
+            app.metadata_windows[&doc.id]
+                .lock()
+                .unwrap()
+                .text
+                .contains("Updated reference")
+        );
+        events
+            .send(Event::Snapshot {
+                documents: vec![],
+                operations: vec![],
+                directories: 0,
+                paused: false,
+            })
+            .unwrap();
+        app.drain(&ctx);
+        assert!(app.metadata_windows.is_empty());
     }
 
     #[test]

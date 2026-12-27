@@ -136,6 +136,10 @@ pub fn tr(text: &str) -> &str {
         "Choose a folder…" => ("Ordner auswählen…", "Choose a folder…"),
         "Open destination" => ("Zielordner öffnen", "Open destination"),
         "Structured metadata" => ("Strukturierte Metadaten", "Structured metadata"),
+        "No saved metadata available." => (
+            "Keine gespeicherten Metadaten vorhanden.",
+            "No saved metadata available.",
+        ),
         "Retry" => ("Erneut versuchen", "Retry"),
         "Retry OCR correction" => ("OCR-Korrektur wiederholen", "Retry OCR correction"),
         "Continue with fresh OCR" => ("Mit frischer OCR fortfahren", "Continue with fresh OCR"),

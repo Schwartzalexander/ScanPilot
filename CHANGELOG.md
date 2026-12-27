@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.4 — Separate structured metadata windows
+
+- Open structured metadata from the document context menu in a separate native window instead of a submenu.
+- Display selectable, read-only formatted JSON with a persistent top-right Copy button that copies all metadata exactly.
+- Reuse a window per document, refresh it with saved profile changes and support missing PDFs without opening the file.
+
 ## 0.4.3 — Automatic update restart
 
 - Force-stop running ScanPilot process trees before building and again before deployment.
