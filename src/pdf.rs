@@ -519,7 +519,7 @@ fn hash_file(path: &Path) -> Result<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -558,7 +558,7 @@ fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> Result<()> {
     fs::rename(source, destination).context("Atomic PDF replacement failed; original retained")
 }
 
@@ -666,9 +666,31 @@ scan.save(sys.argv[1])
                 bbox: [20.0, 35.0, 250.0, 65.0],
             }],
         }];
-        backend.rewrite(&source, &pages, &config).unwrap();
+        let store = crate::store::Store::open(&directory.path().join("state.db")).unwrap();
+        let mut document =
+            crate::model::Document::new(&source, crate::filing::hash_file(&source).unwrap());
+        store.save(&document).unwrap();
+        let original = fs::read(&source).unwrap();
+        crate::backup::rewrite_document(&store, &mut document, |working| {
+            backend.rewrite(working, &pages, &config)
+        })
+        .unwrap();
+        let saved_original = directory
+            .path()
+            .join("backups")
+            .join("objects")
+            .join(format!("{}.pdf", document.original_hash));
+        assert_eq!(fs::read(saved_original).unwrap(), original);
+        assert_eq!(
+            store.document(&document.id).unwrap().unwrap().current_hash,
+            crate::filing::hash_file(&source).unwrap()
+        );
         // A second pass also proves the newly written layer is invisible and removable.
-        backend.rewrite(&source, &pages, &config).unwrap();
+        crate::backup::rewrite_document(&store, &mut document, |working| {
+            backend.rewrite(working, &pages, &config)
+        })
+        .unwrap();
+        crate::filing::recover(&store).unwrap();
     }
 
     #[test]

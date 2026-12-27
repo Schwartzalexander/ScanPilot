@@ -175,11 +175,15 @@ impl Store {
         if operation.status == "completed" && operation.kind != "copy_import" {
             transaction.execute("DELETE FROM file_hashes WHERE path=?1", [&operation.source])?;
         }
-        transaction.execute(
-            "INSERT INTO file_hashes(path,hash) VALUES(?1,?2)
-             ON CONFLICT(path) DO UPDATE SET hash=excluded.hash",
-            params![document.path, document.current_hash],
-        )?;
+        if matches!(document.status.as_str(), "missing" | "deleted") {
+            transaction.execute("DELETE FROM file_hashes WHERE path=?1", [&document.path])?;
+        } else {
+            transaction.execute(
+                "INSERT INTO file_hashes(path,hash) VALUES(?1,?2)
+                 ON CONFLICT(path) DO UPDATE SET hash=excluded.hash",
+                params![document.path, document.current_hash],
+            )?;
+        }
         transaction.commit()?;
         Ok(())
     }

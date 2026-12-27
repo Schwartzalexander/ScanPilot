@@ -337,6 +337,9 @@ impl Worker {
         for warning in filing::recover_with_warnings(&self.store)? {
             self.error(format!("Filesystem recovery requires review: {warning}"));
         }
+        if let Err(error) = crate::backup::clean_workspaces(&self.store) {
+            tracing::warn!("Old PDF working copies retained: {error:#}");
+        }
         let unfinished: HashSet<_> = self
             .store
             .operations()?
@@ -825,6 +828,7 @@ impl Worker {
         if !test {
             self.ensure_no_pending_operations(&doc.id)?;
             self.ensure_inbox_document(doc)?;
+            crate::backup::ensure_snapshot(&self.store, doc)?;
         }
         if doc.pages.is_empty() {
             self.transition(doc, "OCR", test)?;
@@ -911,11 +915,15 @@ impl Worker {
             } else {
                 &doc.pages
             };
-            match pdf.rewrite(&path, corrected, &self.config) {
-                Ok(()) => doc.current_hash = filing::hash_file(&path)?,
+            let corrected = corrected.clone();
+            match crate::backup::rewrite_document(&self.store, doc, |working_copy| {
+                pdf.rewrite(working_copy, &corrected, &self.config)
+            }) {
+                Ok(()) => {}
                 Err(error) => {
                     self.check_cancel()?;
                     self.check_source(doc)?;
+                    self.ensure_no_pending_operations(&doc.id)?;
                     doc.text_layer_rewrite_skipped = true;
                     add_warning(
                         doc,
@@ -1742,10 +1750,10 @@ mod tests {
         }
         fn rewrite(&self, path: &Path, _: &[OcrPage], _: &Config) -> Result<()> {
             self.rewrites.fetch_add(1, Ordering::SeqCst);
-            ensure!(
-                !self.fail_rewrite,
-                "Mock PDF cannot safely replace its text layer"
-            );
+            if self.fail_rewrite {
+                fs::write(path, b"Injected partial backend write")?;
+                bail!("Mock PDF cannot safely replace its text layer");
+            }
             fs::write(path, pdf_bytes('R'))?;
             Ok(())
         }

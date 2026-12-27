@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0 — Durable originals and isolated PDF rewriting
+
+- Save independently verified, content-addressed original PDFs under backups before OCR and file transfers.
+- Run text-layer changes only on isolated working copies; failed backends cannot partially overwrite the user's PDF.
+- Keep original and validated output snapshots plus a durable rewrite intent before replacing a PDF.
+- Recover interrupted replacement/SQLite commit windows automatically while retaining externally changed PDFs and never resurrecting externally deleted files.
+
 ## 0.5.1 — Automatically cancel interrupted transfers
 
 - Cancel stuck transfers automatically when the original still matches its recorded hash, retaining different destination files untouched.

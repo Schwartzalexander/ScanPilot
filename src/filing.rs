@@ -167,6 +167,7 @@ fn transfer_document(
     if source == destination {
         return Ok(());
     }
+    crate::backup::ensure_snapshot(store, doc)?;
     destination_free(&destination)?;
     let mut operation = Operation {
         id: uuid::Uuid::new_v4().to_string(),
@@ -224,7 +225,7 @@ fn transfer_document(
 }
 
 #[cfg(windows)]
-fn finalize_no_clobber(temporary: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn finalize_no_clobber(temporary: &Path, destination: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -245,7 +246,7 @@ fn finalize_no_clobber(temporary: &Path, destination: &Path) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn finalize_no_clobber(temporary: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn finalize_no_clobber(temporary: &Path, destination: &Path) -> Result<()> {
     fs::hard_link(temporary, destination)?;
     fs::remove_file(temporary)?;
     Ok(())
@@ -393,6 +394,11 @@ fn recover_operations(
         if operation.kind == "mkdir" {
             continue;
         }
+        if operation.kind == "rewrite"
+            && ["completed", "undone", "aborted"].contains(&operation.status.as_str())
+        {
+            continue;
+        }
         if operation.status == "completed" {
             if let Err(error) = clean_temporary(&operation) {
                 warnings.push(error.to_string());
@@ -403,7 +409,9 @@ fn recover_operations(
             continue;
         }
         let result = (|| -> Result<()> {
-            if operation.status == "finalized" {
+            if operation.kind == "rewrite" {
+                crate::backup::recover_rewrite(store, &mut operation)?;
+            } else if operation.status == "finalized" {
                 let mut document = store
                     .documents()?
                     .into_iter()
@@ -471,6 +479,11 @@ fn cancel_to_intact_source(store: &Store, operation: &mut Operation) -> Result<b
     }
     operation.status = "aborted".into();
     store.commit_file_operation(&doc, operation)?;
+    if let Err(error) = crate::backup::ensure_snapshot(store, &doc) {
+        tracing::warn!(
+            "Intact original retained; backup will be retried before modification: {error:#}"
+        );
+    }
     if let Err(error) = clean_temporary(operation) {
         tracing::warn!("Cancelled transfer staging retained: {error:#}");
     }

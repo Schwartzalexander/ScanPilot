@@ -31,6 +31,48 @@ pub fn tr(text: &str) -> &str {
             "Explicitly approve creating the suggested folder.",
         ),
         "Move to archive" => ("Ins Archiv verschieben", "Move to archive"),
+        "ScanPilot checks the interrupted transfer automatically. Existing file versions are retained without overwriting them." => {
+            (
+                "ScanPilot prüft den unterbrochenen Verschiebevorgang automatisch. Vorhandene Dateiversionen bleiben erhalten und werden nicht überschrieben.",
+                "ScanPilot checks the interrupted transfer automatically. Existing file versions are retained without overwriting them.",
+            )
+        }
+        "Automatic recovery has not completed yet. Existing file versions are being kept safely." => {
+            (
+                "Die automatische Wiederherstellung konnte noch nicht abgeschlossen werden. Vorhandene Dateiversionen bleiben sicher erhalten.",
+                "Automatic recovery has not completed yet. Existing file versions are being kept safely.",
+            )
+        }
+        "An interrupted filesystem operation requires manual recovery. Source files have been retained where possible." => {
+            (
+                "Ein vorheriger Dateivorgang ist noch nicht abgeschlossen. ScanPilot versucht eine sichere Wiederherstellung; vorhandene Dateiversionen werden dabei nicht überschrieben.",
+                "A previous file transfer is unfinished. ScanPilot attempts safe recovery without overwriting existing file versions.",
+            )
+        }
+        "Original PDF backups and recovery checkpoints are retained in ScanPilot's backup folder." => {
+            (
+                "Original-PDF-Sicherungen und Wiederherstellungsstände bleiben im Sicherungsordner von ScanPilot erhalten.",
+                "Original PDF backups and recovery checkpoints are retained in ScanPilot's backup folder.",
+            )
+        }
+        "PDF text replacement was rolled back automatically. The original PDF and its backup are intact." => {
+            (
+                "Die PDF-Textänderung wurde automatisch zurückgenommen. Original-PDF und Sicherungskopie sind unverändert erhalten.",
+                "PDF text replacement was rolled back automatically. The original PDF and its backup are intact.",
+            )
+        }
+        "The PDF changed outside ScanPilot. Those changes were kept; an original backup remains available." => {
+            (
+                "Die PDF wurde außerhalb von ScanPilot geändert. Diese Änderungen bleiben erhalten; eine Sicherung des Originals ist vorhanden.",
+                "The PDF changed outside ScanPilot. Those changes were kept; an original backup remains available.",
+            )
+        }
+        "The PDF was moved or deleted outside ScanPilot. It was not recreated; an original backup remains available." => {
+            (
+                "Die PDF wurde außerhalb von ScanPilot verschoben oder gelöscht. Sie wurde nicht erneut angelegt; eine Sicherung des Originals ist vorhanden.",
+                "The PDF was moved or deleted outside ScanPilot. It was not recreated; an original backup remains available.",
+            )
+        }
         "An interrupted transfer was cancelled automatically. The unchanged original was retained; any existing destination file was left untouched." => {
             (
                 "Ein unterbrochener Verschiebevorgang wurde automatisch zurückgenommen. Das unveränderte Original ist erhalten; eine vorhandene Zieldatei wurde nicht verändert.",

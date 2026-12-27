@@ -1936,10 +1936,14 @@ impl App {
             }
         });
         if pending_operation {
-            ui.small(tr("Retry first checks this document's interrupted file operation. Only unambiguous journal-backed recovery is automatic; ambiguous files remain untouched."));
+            ui.small(tr("ScanPilot checks the interrupted transfer automatically. Existing file versions are retained without overwriting them."));
         }
         if let Some(error) = error {
-            ui.colored_label(egui::Color32::LIGHT_RED, error);
+            ui.colored_label(egui::Color32::LIGHT_RED,
+                tr("Automatic recovery has not completed yet. Existing file versions are being kept safely."));
+            ui.collapsing(tr("Technical details (original)"), |ui| {
+                readonly_text(ui, &error)
+            });
         }
     }
 
@@ -2191,6 +2195,7 @@ impl App {
             } else {
                 "The selected PDFs will be moved from the inbox to the Windows Recycle Bin. Their saved OCR, summaries and chats remain in history. Restore files using the Recycle Bin if needed."
             }));
+            ui.small(tr("Original PDF backups and recovery checkpoints are retained in ScanPilot's backup folder."));
             ui.label(format!("{}: {}", tr("Selected entries"), request.documents.len()));
             egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                 for doc in &request.documents { ui.monospace(&doc.path); }
@@ -4387,10 +4392,11 @@ mod tests {
             .unwrap();
         app.drain(&ctx);
         assert!(!app.ocr_retry_state[&doc.id].busy);
-        assert!(
-            rendered_text(frame(&mut app, vec![]))
-                .iter()
-                .any(|text| text == "Journal needs review")
+        assert!(rendered_text(frame(&mut app, vec![])).iter().any(|text|
+            text == "Automatic recovery has not completed yet. Existing file versions are being kept safely."));
+        assert_eq!(
+            app.ocr_retry_state[&doc.id].error.as_deref(),
+            Some("Journal needs review")
         );
         let mut updated = doc.clone();
         updated.status = "queued".into();

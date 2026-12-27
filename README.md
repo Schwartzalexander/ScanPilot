@@ -41,6 +41,26 @@ Closing/minimizing can hide the window to the system tray. Exit from the tray/me
 to stop processing safely before updating the executable. Do not copy a live SQLite
 database while the application is running.
 
+## Original backups and automatic recovery
+
+Before OCR or a file transfer, ScanPilot saves an independently verified original
+PDF under `backups/objects` beside `state.db`. Files are stored by SHA-256; matching
+document/version checkpoints under `backups/checkpoints` retain their original
+names, paths and saved processing context for recovery. These are real copies,
+not hardlinks, and do not keep documents
+locked. Backups are retained after successful processing or filing and are not
+included in portable distribution ZIPs.
+
+PDF text-layer replacement runs on an isolated working copy. A failed OCR/PDF
+backend cannot partially overwrite the user file. Only validated output is
+committed; durable rewrite intents allow recovery if the app stops between
+replacing a PDF and saving its database state. External edits are retained, and
+externally deleted or moved PDFs are not silently recreated.
+
+An interrupted transfer whose original remains intact is cancelled automatically
+if it cannot safely complete. Existing, different destination files remain
+untouched; they no longer permanently block the original document.
+
 ## Workflow
 
 - Existing and newly arriving PDFs are processed after writes settle.
