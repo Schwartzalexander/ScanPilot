@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2 — Explain disabled move buttons
+
+- Show disabled-hover tooltips with all active blockers: processing state, error recovery, missing destination, missing new-folder approval or application shutdown.
+- Explain exactly where to approve proposed folders instead of leaving a disabled icon unexplained.
+
 ## 0.4.1 — Continuous GPU preview zoom
 
 - Keep the current PDF texture visible and scale it immediately with a short smooth transition.

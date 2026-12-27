@@ -221,6 +221,36 @@ fn can_file(doc: &Document) -> bool {
     matches!(doc.status.as_str(), "ready_to_file" | "duplicate")
 }
 
+fn move_disabled_reason(doc: &Document, choice: &Choice, closing: bool) -> Option<String> {
+    let mut reasons = Vec::new();
+    if closing {
+        reasons.push(tr("The application is closing; no more files can be moved.").to_owned());
+    }
+    if !can_file(doc) {
+        reasons.push(format!(
+            "{}: {}.",
+            tr("Document is not ready to move"),
+            tr(&doc.status)
+        ));
+        if doc.error.is_some() {
+            reasons
+                .push(tr("Open OCR details to review the error and retry processing.").to_owned());
+        }
+    }
+    match &choice.destination {
+        None => reasons.push(tr("Choose a destination in the New path dropdown.").to_owned()),
+        Some(destination) if !destination.new_components.is_empty() && !choice.approve_new => {
+            reasons.push(format!(
+                "{}\n{}",
+                tr("Approve the new folder first: enable Create folder in the New path dropdown."),
+                destination.new_components.join(" / ")
+            ));
+        }
+        _ => {}
+    }
+    (!reasons.is_empty()).then(|| reasons.join("\n\n"))
+}
+
 fn in_inbox(doc: &Document, config: &Config) -> bool {
     let path = Path::new(&doc.path);
     if !path.is_file() || crate::index::is_reparse(path) {
@@ -1646,24 +1676,25 @@ impl App {
                         if !history {
                             row.col(|ui| {
                                 let choice = self.choice(&doc).clone();
-                                let enabled = can_file(&doc)
-                                    && choice.destination.as_ref().is_some_and(|d| {
-                                        d.new_components.is_empty() || choice.approve_new
-                                    });
-                                if ui
-                                    .add_enabled(
-                                        enabled,
-                                        egui::Button::image(
-                                            egui::Image::new(egui::include_image!(
-                                                "../assets/move-to-archive.svg"
-                                            ))
-                                            .fit_to_exact_size(egui::vec2(28.0, 28.0)),
-                                        )
-                                        .corner_radius(8.0)
-                                        .min_size(egui::vec2(40.0, 30.0)),
+                                let disabled_reason =
+                                    move_disabled_reason(&doc, &choice, self.exit_started);
+                                let response = ui.add_enabled(
+                                    disabled_reason.is_none(),
+                                    egui::Button::image(
+                                        egui::Image::new(egui::include_image!(
+                                            "../assets/move-to-archive.svg"
+                                        ))
+                                        .fit_to_exact_size(egui::vec2(28.0, 28.0)),
                                     )
-                                    .on_hover_text(tr("Move to archive"))
-                                    .clicked()
+                                    .corner_radius(8.0)
+                                    .min_size(egui::vec2(40.0, 30.0)),
+                                );
+                                let response = if let Some(reason) = disabled_reason {
+                                    response.on_disabled_hover_text(reason)
+                                } else {
+                                    response.on_hover_text(tr("Move to archive"))
+                                };
+                                if response.clicked()
                                     && let Some(destination) = choice.destination
                                 {
                                     self.send(Command::File {
@@ -3918,6 +3949,89 @@ mod tests {
             assert_eq!(image.size, [size as usize, size as usize]);
             assert!(image.pixels.iter().any(|pixel| pixel.a() > 0));
         }
+    }
+
+    #[test]
+    fn move_tooltip_explains_every_blocker_and_fresh_ocr_is_not_a_blocker() {
+        let mut doc = Document::new(Path::new("fixture.pdf"), "fixture".into());
+        let mut choice = Choice::default();
+        for language in ["de", "en"] {
+            set_language(language);
+            doc.status = "failed".into();
+            doc.error = Some("Synthetic failure".into());
+            let reason = move_disabled_reason(&doc, &choice, false).unwrap();
+            for label in [
+                "Document is not ready to move",
+                "Open OCR details to review the error and retry processing.",
+                "Choose a destination in the New path dropdown.",
+            ] {
+                assert!(reason.contains(tr(label)));
+            }
+            doc.status = "ready_to_file".into();
+            doc.error = None;
+            doc.correction_state = CorrectionState::Fallback;
+            choice.destination = Some(Destination {
+                directory_id: "fixture".into(),
+                path: "Archive".into(),
+                reason: "Synthetic".into(),
+                new_components: vec!["New folder".into()],
+            });
+            let reason = move_disabled_reason(&doc, &choice, false).unwrap();
+            assert!(reason.contains(tr(
+                "Approve the new folder first: enable Create folder in the New path dropdown."
+            )));
+            assert!(reason.contains("New folder"));
+            choice.approve_new = true;
+            assert!(move_disabled_reason(&doc, &choice, false).is_none());
+            assert!(
+                move_disabled_reason(&doc, &choice, true)
+                    .unwrap()
+                    .contains(tr(
+                        "The application is closing; no more files can be moved."
+                    ))
+            );
+            choice = Choice::default();
+        }
+    }
+
+    #[test]
+    fn hovering_the_disabled_move_icon_actually_renders_its_explanation() {
+        set_language("en");
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        let mut doc = Document::new(&dir.path().join("Synthetic.pdf"), "fixture".into());
+        doc.status = "ready_to_file".into();
+        doc.destinations.push(Destination {
+            directory_id: "fixture".into(),
+            path: "Archive".into(),
+            reason: "Synthetic".into(),
+            new_components: vec!["Needs approval".into()],
+        });
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut frame = |events| {
+            ctx.run(raw_frame(1000.0, 600.0, events), |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| app.document_table(ui, vec![doc.clone()], false));
+            })
+        };
+        frame(vec![]);
+        let output = frame(vec![]);
+        let pos = egui::pos2(
+            text_position(&output, "Move").x + 8.0,
+            text_position(&output, "Pending").y + 3.0,
+        );
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        let texts = rendered_text(frame(vec![]));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Approve the new folder first")),
+            "The explanation must be visible even though the button is disabled: {texts:?}"
+        );
     }
 
     #[test]

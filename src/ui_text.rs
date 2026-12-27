@@ -31,6 +31,26 @@ pub fn tr(text: &str) -> &str {
             "Explicitly approve creating the suggested folder.",
         ),
         "Move to archive" => ("Ins Archiv verschieben", "Move to archive"),
+        "Document is not ready to move" => (
+            "Dokument ist noch nicht ablagebereit",
+            "Document is not ready to move",
+        ),
+        "The application is closing; no more files can be moved." => (
+            "Die Anwendung wird beendet; Dateien können nicht mehr verschoben werden.",
+            "The application is closing; no more files can be moved.",
+        ),
+        "Open OCR details to review the error and retry processing." => (
+            "Öffne die OCR-Details, um den Fehler zu prüfen und die Verarbeitung erneut zu starten.",
+            "Open OCR details to review the error and retry processing.",
+        ),
+        "Choose a destination in the New path dropdown." => (
+            "Wähle im Dropdown „Neuer Pfad“ einen Zielordner aus.",
+            "Choose a destination in the New path dropdown.",
+        ),
+        "Approve the new folder first: enable Create folder in the New path dropdown." => (
+            "Der neue Ordner muss zuerst bestätigt werden: Aktiviere „Ordner erstellen“ im Dropdown „Neuer Pfad“.",
+            "Approve the new folder first: enable Create folder in the New path dropdown.",
+        ),
         "Select visible" => ("Sichtbare auswählen", "Select visible"),
         "Clear" => ("Auswahl aufheben", "Clear"),
         "Batch file…" => ("Auswahl ablegen…", "Batch file…"),
