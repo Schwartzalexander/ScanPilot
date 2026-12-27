@@ -423,6 +423,7 @@ pub(crate) fn recover_rewrite(store: &Store, operation: &mut Operation) -> Resul
                 document.original_name = old.original_name;
                 document.original_hash = old.original_hash;
                 document.fallback_date = old.fallback_date;
+                document.created_at = old.created_at.or(document.created_at);
                 document.processing_warnings.push(
                     "The PDF changed outside ScanPilot. Those changes were kept; an original backup remains available.".into());
             }

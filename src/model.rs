@@ -102,6 +102,8 @@ pub struct Document {
     pub attempts: u32,
     pub retry_after: i64,
     pub modified_at: i64,
+    #[serde(default)]
+    pub created_at: Option<i64>,
 }
 
 impl Document {
@@ -134,8 +136,19 @@ impl Document {
             attempts: 0,
             retry_after: 0,
             modified_at: chrono::Utc::now().timestamp(),
+            created_at: file_creation_timestamp(path),
         }
     }
+}
+
+pub(crate) fn file_creation_timestamp(path: &std::path::Path) -> Option<i64> {
+    std::fs::metadata(path)
+        .ok()?
+        .created()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

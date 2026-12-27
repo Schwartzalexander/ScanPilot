@@ -12,5 +12,6 @@ pub mod pdf;
 pub mod platform;
 pub mod store;
 pub mod ui;
+mod ui_table;
 pub(crate) mod ui_text;
 pub mod values;

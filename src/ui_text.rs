@@ -21,6 +21,13 @@ pub fn tr(text: &str) -> &str {
             "Search name, path, metadata…",
         ),
         "Original filename" => ("Original-Dateiname", "Original filename"),
+        "Creation date" => ("Erstellungsdatum", "Creation date"),
+        "No archive entries." => ("Archiv ist leer.", "No archive entries."),
+        "No documents in the inbox." => ("Posteingang ist leer.", "No documents in the inbox."),
+        "Click to sort; drag to reorder columns" => (
+            "Klicken zum Sortieren; ziehen zum Umordnen der Spalten",
+            "Click to sort; drag to reorder columns",
+        ),
         "New filename" => ("Neuer Dateiname", "New filename"),
         "Suggested path" => ("Vorgeschlagener Pfad", "Suggested path"),
         "New path" => ("Neuer Pfad", "New path"),

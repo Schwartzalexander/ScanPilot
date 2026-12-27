@@ -629,6 +629,7 @@ impl Worker {
                     doc.original_name = docs[i].original_name.clone();
                     doc.original_hash = docs[i].original_hash.clone();
                     doc.fallback_date = docs[i].fallback_date.clone();
+                    doc.created_at = docs[i].created_at.or(doc.created_at);
                     doc.modified_at = modified
                         .duration_since(SystemTime::UNIX_EPOCH)
                         .unwrap_or_default()
@@ -1060,6 +1061,11 @@ impl Worker {
     }
     fn backfill_profiles(&self) -> Result<()> {
         for mut document in self.store.documents()? {
+            let creation = document
+                .created_at
+                .is_none()
+                .then(|| crate::model::file_creation_timestamp(Path::new(&document.path)))
+                .flatten();
             let missing_summary = document
                 .metadata
                 .as_ref()
@@ -1073,7 +1079,9 @@ impl Worker {
                 || missing_summary
                 || repair
                 || legacy_completed
+                || creation.is_some()
             {
+                document.created_at = document.created_at.or(creation);
                 if legacy_completed {
                     document.correction_state = CorrectionState::Completed;
                 }

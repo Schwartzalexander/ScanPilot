@@ -1,4 +1,5 @@
 //! Native, event-driven review interface. Filesystem mutations are owned by the engine.
+use crate::ui_table::{Column as DocumentColumn, TablePreferences, creation_date, ocr_status};
 use crate::ui_text::{self, set_language, setting_description, tr};
 use crate::{
     config::Config,
@@ -362,7 +363,6 @@ struct App {
     view: View,
     search: String,
     filter: String,
-    sort: usize,
     paused: bool,
     directories: usize,
     status: String,
@@ -398,7 +398,8 @@ struct App {
     prompt_loaded: bool,
     details_width: f32,
     preview_height: f32,
-    table_weights: [f32; 5],
+    tables: [TablePreferences; 2],
+    column_drag: Option<(bool, DocumentColumn)>,
     screenshot_output: Option<PathBuf>,
     screenshot_frames: usize,
     screenshot_requested: bool,
@@ -474,7 +475,6 @@ impl App {
             view: View::Inbox,
             search: String::new(),
             filter: "All".into(),
-            sort: 0,
             paused: false,
             directories: 0,
             status: "Connecting to worker…".into(),
@@ -513,12 +513,11 @@ impl App {
             prompt_loaded: false,
             details_width: width("details_width", 440.0),
             preview_height: width("preview_height", 420.0).max(140.0),
-            table_weights: cc
-                .storage
-                .and_then(|s| s.get_string("table_weights"))
-                .and_then(|s| serde_json::from_str::<[f32; 5]>(&s).ok())
-                .filter(|w| w.iter().all(|v| v.is_finite() && *v > 0.0))
-                .unwrap_or([0.24, 0.26, 0.34, 0.09, 0.07]),
+            tables: [
+                TablePreferences::load(cc.storage, false),
+                TablePreferences::load(cc.storage, true),
+            ],
+            column_drag: None,
             screenshot_output,
             screenshot_frames: 0,
             screenshot_requested: false,
@@ -1454,16 +1453,6 @@ impl App {
                         ui.selectable_value(&mut self.filter, status.into(), tr(status));
                     }
                 });
-            egui::ComboBox::from_id_salt("sort")
-                .selected_text(tr(["Newest", "Oldest", "Filename", "Status"][self.sort]))
-                .show_ui(ui, |ui| {
-                    for (index, label) in ["Newest", "Oldest", "Filename", "Status"]
-                        .iter()
-                        .enumerate()
-                    {
-                        ui.selectable_value(&mut self.sort, index, tr(label));
-                    }
-                });
             if ui
                 .add_enabled(
                     !self.selected.is_empty(),
@@ -1495,12 +1484,7 @@ impl App {
             })
             .cloned()
             .collect();
-        match self.sort {
-            0 => docs.sort_by_key(|doc| std::cmp::Reverse(doc.modified_at)),
-            1 => docs.sort_by_key(|doc| doc.modified_at),
-            2 => docs.sort_by_key(|doc| doc.path.to_lowercase()),
-            _ => docs.sort_by_key(|doc| doc.status.clone()),
-        }
+        self.sort_documents(&mut docs, false);
         if !ui.ctx().wants_keyboard_input() && !docs.is_empty() {
             let direction = ui.input(|input| {
                 if input.key_pressed(egui::Key::ArrowDown) {
@@ -1526,10 +1510,72 @@ impl App {
         self.document_table(ui, docs, false);
     }
 
+    fn sort_documents(&mut self, docs: &mut [Document], history: bool) {
+        let preferences = self.tables[usize::from(history)].clone();
+        let key = |this: &mut Self, doc: &Document| -> String {
+            match preferences.sort {
+                DocumentColumn::Original => doc.original_name.clone(),
+                DocumentColumn::Filename if history => Path::new(&doc.path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into(),
+                DocumentColumn::Filename => this.choice(doc).name.clone(),
+                DocumentColumn::Path if history => this.display_path(
+                    &Path::new(&doc.path)
+                        .parent()
+                        .unwrap_or(Path::new(""))
+                        .to_string_lossy(),
+                ),
+                DocumentColumn::Path => this
+                    .choice(doc)
+                    .destination
+                    .clone()
+                    .as_ref()
+                    .map(|d| destination_label(d, &this.config.archive.roots))
+                    .unwrap_or_default(),
+                DocumentColumn::Ocr => tr(ocr_status(doc)).into(),
+                DocumentColumn::Move => {
+                    let pending = this.operations.iter().any(|op| {
+                        op.document_id == doc.id
+                            && !["completed", "undone", "aborted"].contains(&op.status.as_str())
+                    });
+                    let exiting = this.exit_started;
+                    let choice = this.choice(doc);
+                    format!(
+                        "{} {}",
+                        move_disabled_reason(doc, choice, exiting, pending).is_none(),
+                        doc.status
+                    )
+                }
+                DocumentColumn::Created => String::new(),
+            }
+            .to_lowercase()
+        };
+        let keys: HashMap<_, _> = docs.iter().map(|d| (d.id.clone(), key(self, d))).collect();
+        docs.sort_by(|a, b| {
+            let order = if preferences.sort == DocumentColumn::Created {
+                a.created_at.cmp(&b.created_at)
+            } else {
+                keys[&a.id].cmp(&keys[&b.id])
+            };
+            let order = if preferences.descending {
+                order.reverse()
+            } else {
+                order
+            };
+            order.then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
     fn document_table(&mut self, ui: &mut egui::Ui, docs: Vec<Document>, history: bool) {
         use egui_extras::{Column, TableBuilder};
-        let count = if history { 4 } else { 5 };
-        let total: f32 = self.table_weights[..count].iter().sum();
+        let table_index = usize::from(history);
+        let preferences = self.tables[table_index].clone();
+        let empty_painter = ui.painter().clone();
+        let count = preferences.order.len();
+        let total: f32 = preferences.weights.iter().sum();
+        let mut reorder = None;
         let selection_width = 28.0;
         let available = (ui.available_width()
             - selection_width
@@ -1547,12 +1593,13 @@ impl App {
             .resizable(false)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::exact(selection_width).clip(true));
-        for weight in &self.table_weights[..count] {
+        for weight in &preferences.weights {
             table = table.column(Column::exact(available * weight / total).clip(true));
         }
         table
-            .header(28.0, |mut row| {
+            .header(36.0, |mut row| {
                 row.col(|ui| {
+                    paint_table_header(ui);
                     let selected = if history {
                         &mut self.history_selected
                     } else {
@@ -1579,20 +1626,70 @@ impl App {
                         }
                     }
                 });
-                for (index, title) in [
-                    "Original filename",
-                    "New filename",
-                    "New path",
-                    "OCR",
-                    "Move",
-                ]
-                .into_iter()
-                .take(count)
-                .enumerate()
-                {
+                for (index, column) in preferences.order.iter().copied().enumerate() {
                     row.col(|ui| {
-                        ui.strong(tr(title));
+                        paint_table_header(ui);
                         let rect = ui.max_rect();
+                        let header = egui::Rect::from_min_max(
+                            rect.min,
+                            rect.right_bottom() - egui::vec2(7.0, 0.0),
+                        );
+                        ui.set_max_width((header.width() - 13.0).max(0.0));
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(tr(column.title())).strong())
+                                .truncate(),
+                        );
+                        if column == preferences.sort {
+                            let center = egui::pos2(header.right() - 6.0, header.center().y);
+                            let sign = if preferences.descending { -1.0 } else { 1.0 };
+                            ui.painter().add(egui::Shape::convex_polygon(
+                                vec![
+                                    center + egui::vec2(-3.5, sign * 2.5),
+                                    center + egui::vec2(3.5, sign * 2.5),
+                                    center + egui::vec2(0.0, sign * -2.5),
+                                ],
+                                ui.visuals().strong_text_color(),
+                                egui::Stroke::NONE,
+                            ));
+                        }
+                        let response = ui
+                            .interact(
+                                header,
+                                ui.id().with(("header", column.title())),
+                                egui::Sense::click_and_drag(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::Grab)
+                            .on_hover_text(tr("Click to sort; drag to reorder columns"));
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                tr(column.title()),
+                            )
+                        });
+                        if response.clicked() {
+                            self.tables[table_index].toggle_sort(column);
+                        }
+                        if response.drag_started() {
+                            self.column_drag = Some((history, column));
+                        }
+                        if let Some((origin, dragged)) = self.column_drag
+                            && origin == history
+                        {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            if ui.input(|i| {
+                                i.pointer.interact_pos().is_some_and(|p| header.contains(p))
+                            }) {
+                                ui.painter().vline(
+                                    header.left(),
+                                    header.y_range(),
+                                    egui::Stroke::new(3.0_f32, ui.visuals().selection.stroke.color),
+                                );
+                                if ui.input(|i| i.pointer.any_released()) {
+                                    reorder = Some((dragged, column));
+                                }
+                            }
+                        }
                         let handle = egui::Rect::from_center_size(
                             egui::pos2(rect.right(), rect.center().y),
                             egui::vec2(8.0, rect.height()),
@@ -1608,7 +1705,7 @@ impl App {
                         if response.dragged() {
                             let delta = ui.input(|i| i.pointer.delta().x);
                             resize_columns(
-                                &mut self.table_weights[..count],
+                                &mut self.tables[table_index].weights,
                                 index,
                                 delta / available * total,
                             );
@@ -1617,6 +1714,27 @@ impl App {
                 }
             })
             .body(|mut body| {
+                if docs.is_empty() {
+                    body.row(34.0, |mut row| {
+                        row.col(|_| {});
+                        row.col(|ui| {
+                            empty_painter.text(
+                                ui.max_rect().left_center(),
+                                egui::Align2::LEFT_CENTER,
+                                tr(if history {
+                                    "No archive entries."
+                                } else {
+                                    "No documents in the inbox."
+                                }),
+                                egui::FontId::proportional(13.0),
+                                ui.visuals().weak_text_color(),
+                            );
+                        });
+                        for _ in 1..count {
+                            row.col(|_| {});
+                        }
+                    });
+                }
                 for doc in docs {
                     body.row(34.0, |mut row| {
                         row.col(|ui| {
@@ -1634,81 +1752,83 @@ impl App {
                                 }
                             }
                         });
-                        row.col(|ui| {
-                            if history {
-                                selectable_cell(ui, &doc.original_name);
-                                return;
-                            }
-                            let response = ui
-                                .add(
-                                    egui::Button::selectable(
-                                        self.focused.as_ref() == Some(&doc.id),
-                                        &doc.original_name,
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(&doc.original_name);
-                            if response.clicked() {
-                                self.focused = Some(doc.id.clone());
-                                self.page = 0;
-                                self.preview_key = None;
-                                self.preview_image = None;
-                            }
-                        });
-                        row.col(|ui| {
-                            if history {
-                                selectable_cell(
-                                    ui,
-                                    &Path::new(&doc.path)
-                                        .file_name()
-                                        .unwrap_or_default()
-                                        .to_string_lossy(),
-                                );
-                                return;
-                            }
-                            let current = self.choice(&doc).name.clone();
-                            let mut name = current.clone();
-                            egui::ComboBox::from_id_salt(("name", &doc.id))
-                                .selected_text(&name)
-                                .width(ui.available_width().max(0.0))
-                                .show_ui(ui, |ui| {
-                                    for suggested in &doc.names {
-                                        ui.selectable_value(
-                                            &mut name,
-                                            suggested.clone(),
-                                            suggested,
-                                        );
+                        for column in &preferences.order {
+                            row.col(|ui| match column {
+                                DocumentColumn::Original => {
+                                    if history {
+                                        selectable_cell(ui, &doc.original_name);
+                                        return;
                                     }
-                                });
-                            if name != current {
-                                self.choice(&doc).name = name.clone();
-                                self.send(Command::Rename {
-                                    id: doc.id.clone(),
-                                    name,
-                                });
-                            }
-                        });
-                        row.col(|ui| {
-                            if history {
-                                selectable_cell(
-                                    ui,
-                                    &self.display_path(
-                                        &Path::new(&doc.path)
-                                            .parent()
-                                            .unwrap_or(Path::new(""))
-                                            .to_string_lossy(),
-                                    ),
-                                );
-                                return;
-                            }
-                            let roots = self.config.archive.roots.clone();
-                            let choice = self.choice(&doc);
-                            let label = choice
-                                .destination
-                                .as_ref()
-                                .map(|d| destination_label(d, &roots))
-                                .unwrap_or_else(|| tr("Choose a folder…").into());
-                            egui::ComboBox::from_id_salt(("path", &doc.id))
+                                    let response = ui
+                                        .add(
+                                            egui::Button::selectable(
+                                                self.focused.as_ref() == Some(&doc.id),
+                                                &doc.original_name,
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&doc.original_name);
+                                    if response.clicked() {
+                                        self.focused = Some(doc.id.clone());
+                                        self.page = 0;
+                                        self.preview_key = None;
+                                        self.preview_image = None;
+                                    }
+                                }
+                                DocumentColumn::Filename => {
+                                    if history {
+                                        selectable_cell(
+                                            ui,
+                                            &Path::new(&doc.path)
+                                                .file_name()
+                                                .unwrap_or_default()
+                                                .to_string_lossy(),
+                                        );
+                                        return;
+                                    }
+                                    let current = self.choice(&doc).name.clone();
+                                    let mut name = current.clone();
+                                    egui::ComboBox::from_id_salt(("name", &doc.id))
+                                        .selected_text(&name)
+                                        .width(ui.available_width().max(0.0))
+                                        .show_ui(ui, |ui| {
+                                            for suggested in &doc.names {
+                                                ui.selectable_value(
+                                                    &mut name,
+                                                    suggested.clone(),
+                                                    suggested,
+                                                );
+                                            }
+                                        });
+                                    if name != current {
+                                        self.choice(&doc).name = name.clone();
+                                        self.send(Command::Rename {
+                                            id: doc.id.clone(),
+                                            name,
+                                        });
+                                    }
+                                }
+                                DocumentColumn::Path => {
+                                    if history {
+                                        selectable_cell(
+                                            ui,
+                                            &self.display_path(
+                                                &Path::new(&doc.path)
+                                                    .parent()
+                                                    .unwrap_or(Path::new(""))
+                                                    .to_string_lossy(),
+                                            ),
+                                        );
+                                        return;
+                                    }
+                                    let roots = self.config.archive.roots.clone();
+                                    let choice = self.choice(&doc);
+                                    let label = choice
+                                        .destination
+                                        .as_ref()
+                                        .map(|d| destination_label(d, &roots))
+                                        .unwrap_or_else(|| tr("Choose a folder…").into());
+                                    egui::ComboBox::from_id_salt(("path", &doc.id))
                                 .selected_text(label)
                                 .width(ui.available_width().max(0.0))
                                 .show_ui(ui, |ui| {
@@ -1760,65 +1880,63 @@ impl App {
                                             ));
                                     }
                                 });
-                        });
-                        row.col(|ui| {
-                            let status = if doc.pages.is_empty() {
-                                "Pending"
-                            } else if doc.correction_state == CorrectionState::Fallback {
-                                "Fallback"
-                            } else {
-                                "Available"
-                            };
-                            if history {
-                                selectable_cell(ui, tr(status));
-                                return;
-                            }
-                            if ui
-                                .button(tr(status))
-                                .on_hover_text(tr("Show OCR details"))
-                                .clicked()
-                            {
-                                self.ocr_dialog = Some(doc.clone());
-                            }
-                        });
-                        if !history {
-                            row.col(|ui| {
-                                let choice = self.choice(&doc).clone();
-                                let pending_operation = self.operations.iter().any(|operation| {
-                                    operation.document_id == doc.id
-                                        && !["completed", "undone", "aborted"]
-                                            .contains(&operation.status.as_str())
-                                });
-                                let disabled_reason = move_disabled_reason(
-                                    &doc,
-                                    &choice,
-                                    self.exit_started,
-                                    pending_operation,
-                                );
-                                let response = ui.add_enabled(
-                                    disabled_reason.is_none(),
-                                    egui::Button::image(
-                                        egui::Image::new(egui::include_image!(
-                                            "../assets/move-to-archive.svg"
-                                        ))
-                                        .fit_to_exact_size(egui::vec2(28.0, 28.0)),
-                                    )
-                                    .corner_radius(8.0)
-                                    .min_size(egui::vec2(40.0, 30.0)),
-                                );
-                                let response = if let Some(reason) = disabled_reason {
-                                    response.on_disabled_hover_text(reason)
-                                } else {
-                                    response.on_hover_text(tr("Move to archive"))
-                                };
-                                if response.clicked()
-                                    && let Some(destination) = choice.destination
-                                {
-                                    self.send(Command::File {
-                                        id: doc.id.clone(),
-                                        destination,
-                                        approve_new: choice.approve_new,
-                                    });
+                                }
+                                DocumentColumn::Ocr => {
+                                    let status = ocr_status(&doc);
+                                    if history {
+                                        selectable_cell(ui, tr(status));
+                                        return;
+                                    }
+                                    if ui
+                                        .button(tr(status))
+                                        .on_hover_text(tr("Show OCR details"))
+                                        .clicked()
+                                    {
+                                        self.ocr_dialog = Some(doc.clone());
+                                    }
+                                }
+                                DocumentColumn::Created => {
+                                    selectable_cell(ui, &creation_date(&doc));
+                                }
+                                DocumentColumn::Move => {
+                                    let choice = self.choice(&doc).clone();
+                                    let pending_operation =
+                                        self.operations.iter().any(|operation| {
+                                            operation.document_id == doc.id
+                                                && !["completed", "undone", "aborted"]
+                                                    .contains(&operation.status.as_str())
+                                        });
+                                    let disabled_reason = move_disabled_reason(
+                                        &doc,
+                                        &choice,
+                                        self.exit_started,
+                                        pending_operation,
+                                    );
+                                    let response = ui.add_enabled(
+                                        disabled_reason.is_none(),
+                                        egui::Button::image(
+                                            egui::Image::new(egui::include_image!(
+                                                "../assets/move-to-archive.svg"
+                                            ))
+                                            .fit_to_exact_size(egui::vec2(28.0, 28.0)),
+                                        )
+                                        .corner_radius(8.0)
+                                        .min_size(egui::vec2(40.0, 30.0)),
+                                    );
+                                    let response = if let Some(reason) = disabled_reason {
+                                        response.on_disabled_hover_text(reason)
+                                    } else {
+                                        response.on_hover_text(tr("Move to archive"))
+                                    };
+                                    if response.clicked()
+                                        && let Some(destination) = choice.destination
+                                    {
+                                        self.send(Command::File {
+                                            id: doc.id.clone(),
+                                            destination,
+                                            approve_new: choice.approve_new,
+                                        });
+                                    }
                                 }
                             });
                         }
@@ -1840,6 +1958,12 @@ impl App {
                     });
                 }
             });
+        if let Some((from, to)) = reorder {
+            self.tables[table_index].reorder(from, to);
+        }
+        if ui.input(|i| i.pointer.any_released() || !i.pointer.primary_down()) {
+            self.column_drag = None;
+        }
     }
 
     fn details(&mut self, ui: &mut egui::Ui) {
@@ -2344,7 +2468,7 @@ impl App {
         );
         self.delete_selected_button(ui, true);
         let needle = self.search.to_lowercase();
-        let docs = self
+        let mut docs: Vec<_> = self
             .documents
             .iter()
             .filter(|doc| {
@@ -2355,6 +2479,7 @@ impl App {
             })
             .cloned()
             .collect();
+        self.sort_documents(&mut docs, true);
         self.document_table(ui, docs, true);
     }
 
@@ -3178,8 +3303,12 @@ impl eframe::App for App {
         storage.set_string("details_width", self.details_width.to_string());
         storage.set_string("preview_height", self.preview_height.to_string());
         storage.set_string(
-            "table_weights",
-            serde_json::to_string(&self.table_weights).unwrap(),
+            "inbox_table",
+            serde_json::to_string(&self.tables[0]).unwrap(),
+        );
+        storage.set_string(
+            "archive_table",
+            serde_json::to_string(&self.tables[1]).unwrap(),
         );
     }
 }
@@ -3190,6 +3319,19 @@ fn selectable_cell(ui: &mut egui::Ui, text: &str) {
         egui::TextEdit::singleline(&mut text)
             .frame(false)
             .desired_width(ui.available_width()),
+    );
+}
+
+fn paint_table_header(ui: &egui::Ui) {
+    let rect = ui
+        .max_rect()
+        .expand2(egui::vec2(ui.spacing().item_spacing.x * 0.5, 0.0));
+    ui.painter()
+        .rect_filled(rect, 0.0, ui.visuals().widgets.active.bg_fill);
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom(),
+        egui::Stroke::new(1.5_f32, ui.visuals().selection.stroke.color),
     );
 }
 
@@ -3723,7 +3865,6 @@ mod tests {
             view: View::Inbox,
             search: String::new(),
             filter: "All".into(),
-            sort: 0,
             paused: false,
             directories: 0,
             status: String::new(),
@@ -3759,7 +3900,8 @@ mod tests {
             prompt_loaded: false,
             details_width: 440.0,
             preview_height: 420.0,
-            table_weights: [0.24, 0.26, 0.34, 0.09, 0.07],
+            tables: [TablePreferences::new(false), TablePreferences::new(true)],
+            column_drag: None,
             screenshot_output: None,
             screenshot_frames: 0,
             screenshot_requested: false,
@@ -4135,16 +4277,17 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         }]);
         assert!(
-            app.table_weights[0] > 0.3,
+            app.tables[0].weights[0] > 0.28,
             "Column did not resize: {:?}",
-            app.table_weights
+            app.tables[0].weights
         );
-        assert!(app.table_weights[1] < 0.26);
-        assert!((app.table_weights.iter().sum::<f32>() - 1.0).abs() < 0.0001);
+        assert!(app.tables[0].weights[1] < 0.23);
+        assert!((app.tables[0].weights.iter().sum::<f32>() - 1.0).abs() < 0.0001);
     }
 
     #[test]
     fn preview_height_and_column_weights_are_saved_as_preferences() {
+        use eframe::Storage;
         #[derive(Default)]
         struct MemoryStorage(HashMap<String, String>);
         impl eframe::Storage for MemoryStorage {
@@ -4159,14 +4302,133 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(dir.path().to_owned());
         app.preview_height = 537.0;
-        resize_columns(&mut app.table_weights, 1, 0.12);
+        resize_columns(&mut app.tables[0].weights, 1, 0.12);
+        app.tables[0].reorder(DocumentColumn::Created, DocumentColumn::Original);
+        app.tables[1].reorder(DocumentColumn::Ocr, DocumentColumn::Path);
         let mut storage = MemoryStorage::default();
         eframe::App::save(&mut app, &mut storage);
         assert_eq!(storage.0["preview_height"].parse::<f32>().unwrap(), 537.0);
+        assert_eq!(TablePreferences::load(Some(&storage), false), app.tables[0]);
+        assert_eq!(TablePreferences::load(Some(&storage), true), app.tables[1]);
+        storage.set_string("inbox_table", "{\"order\":[]}".into());
         assert_eq!(
-            serde_json::from_str::<[f32; 5]>(&storage.0["table_weights"]).unwrap(),
-            app.table_weights
+            TablePreferences::load(Some(&storage), false),
+            TablePreferences::new(false)
         );
+        storage.set_string("table_weights", "[0.24,0.26,0.34,0.09,0.07]".into());
+        let migrated = TablePreferences::load(Some(&storage), false);
+        assert!(migrated.valid(false));
+        assert_eq!(migrated.weights[0], 0.24);
+        assert_eq!(migrated.weights[5], 0.07);
+    }
+
+    #[test]
+    fn both_tables_sort_on_header_click_and_display_empty_messages() {
+        set_language("en");
+        for history in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = test_app(dir.path().to_owned());
+            app.view = if history { View::History } else { View::Inbox };
+            for (name, created) in [("Bravo.pdf", 20), ("Alpha.pdf", 10)] {
+                let path = dir.path().join(name);
+                if !history {
+                    std::fs::write(&path, b"fixture").unwrap();
+                }
+                let mut doc = Document::new(&path, "fixture".into());
+                doc.created_at = Some(created);
+                app.documents.push(doc);
+            }
+            let ctx = egui::Context::default();
+            let frame = |app: &mut App, events| {
+                ctx.run(raw_frame(1200.0, 600.0, events), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if history {
+                            app.history(ui);
+                        } else {
+                            app.inbox(ui);
+                        }
+                    });
+                })
+            };
+            frame(&mut app, vec![]);
+            let output = frame(&mut app, vec![]);
+            assert!(text_position(&output, "Bravo.pdf").y < text_position(&output, "Alpha.pdf").y);
+            let header = text_position(&output, "Original filename");
+            frame(
+                &mut app,
+                pointer_click(header, egui::PointerButton::Primary),
+            );
+            let output = frame(&mut app, vec![]);
+            assert!(text_position(&output, "Alpha.pdf").y < text_position(&output, "Bravo.pdf").y);
+            frame(
+                &mut app,
+                pointer_click(header, egui::PointerButton::Primary),
+            );
+            let output = frame(&mut app, vec![]);
+            assert!(text_position(&output, "Bravo.pdf").y < text_position(&output, "Alpha.pdf").y);
+            assert!(app.tables[usize::from(history)].descending);
+            app.search = "no matching document".into();
+            let output = frame(&mut app, vec![]);
+            let message = if history {
+                "No archive entries."
+            } else {
+                "No documents in the inbox."
+            };
+            assert!(text_position(&output, message).y > text_position(&output, "Creation date").y);
+        }
+    }
+
+    #[test]
+    fn dragging_headers_reorders_cells_without_changing_sort_or_column_widths() {
+        set_language("en");
+        for history in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = test_app(dir.path().to_owned());
+            let original_width = app.tables[usize::from(history)].weights[0];
+            let ctx = egui::Context::default();
+            let frame = |app: &mut App, events| {
+                ctx.run(raw_frame(1200.0, 600.0, events), |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| app.document_table(ui, vec![], history));
+                })
+            };
+            frame(&mut app, vec![]);
+            let output = frame(&mut app, vec![]);
+            let start = text_position(&output, "Original filename") + egui::vec2(20.0, 0.0);
+            let end = text_position(&output, "New path") + egui::vec2(20.0, 0.0);
+            frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(start),
+                    egui::Event::PointerButton {
+                        pos: start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            frame(&mut app, vec![egui::Event::PointerMoved(end)]);
+            frame(
+                &mut app,
+                vec![egui::Event::PointerButton {
+                    pos: end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            let preferences = &app.tables[usize::from(history)];
+            assert_eq!(preferences.order[2], DocumentColumn::Original);
+            assert_eq!(preferences.weights[2], original_width);
+            assert_eq!(preferences.sort, DocumentColumn::Created);
+            assert!(preferences.descending);
+            let output = frame(&mut app, vec![]);
+            assert!(
+                text_position(&output, "New path").x
+                    < text_position(&output, "Original filename").x
+            );
+        }
     }
 
     #[test]

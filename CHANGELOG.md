@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0 — Sortable, customizable document tables
+
+- Sort inbox and archive tables by clicking any column header, with ascending/descending indicators.
+- Add persistent original file creation dates, including backward-compatible profile migration.
+- Reorder columns by dragging headers and retain independent widths, order and sorting in each profile.
+- Highlight table headers and display a short message beneath them when no rows are visible.
+
 ## 0.6.0 — Durable originals and isolated PDF rewriting
 
 - Save independently verified, content-addressed original PDFs under backups before OCR and file transfers.
