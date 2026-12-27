@@ -3,7 +3,7 @@ use crate::{
     model::{Document, Operation},
     store::Store,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -179,28 +179,48 @@ fn transfer_document(
         timestamp: chrono::Utc::now().to_rfc3339(),
     };
     store.save_operation(&operation)?;
-    let temporary = temporary(&operation)?;
-    {
-        let mut input = File::open(&source)?;
-        let mut output = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        std::io::copy(&mut input, &mut output)?;
-        output.flush()?;
-        output.sync_all()?;
+    let result = (|| -> Result<()> {
+        let temporary = temporary(&operation)?;
+        {
+            let mut input = File::open(&source)?;
+            let mut output = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temporary)?;
+            std::io::copy(&mut input, &mut output)?;
+            output.flush()?;
+            output.sync_all()?;
+        }
+        ensure!(
+            hash_file(&temporary)? == operation.hash && hash_file(&source)? == operation.hash,
+            "Copy verification failed; source retained"
+        );
+        stage(store, &mut operation, "copied")?;
+        destination_free(&destination)?;
+        finalize_no_clobber(&temporary, &destination)
+            .context("Atomic no-clobber finalization failed; source retained")?;
+        stage(store, &mut operation, "finalized")?;
+        finish(store, &mut operation, doc)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        // Resolve an interrupted attempt immediately, not only after restarting.
+        // Recovery never overwrites an existing destination.
+        for warning in recover_document(store, &doc.id)? {
+            tracing::warn!("Transfer recovery: {warning}");
+        }
+        if let Some(saved) = store.document(&doc.id)? {
+            *doc = saved;
+        }
+        if store
+            .operations()?
+            .iter()
+            .any(|op| op.id == operation.id && op.status == "completed")
+        {
+            return Ok(());
+        }
     }
-    ensure!(
-        hash_file(&temporary)? == operation.hash && hash_file(&source)? == operation.hash,
-        "Copy verification failed; source retained"
-    );
-    stage(store, &mut operation, "copied")?;
-    destination_free(&destination)?;
-    finalize_no_clobber(&temporary, &destination)
-        .context("Atomic no-clobber finalization failed; source retained")?;
-    stage(store, &mut operation, "finalized")?;
-    finish(store, &mut operation, doc)?;
-    Ok(())
+    result
 }
 
 #[cfg(windows)]
@@ -265,13 +285,13 @@ fn finish(store: &Store, operation: &mut Operation, doc: &mut Document) -> Resul
     .into();
     doc.error = None;
     doc.modified_at = chrono::Utc::now().timestamp();
-    store.save(doc)?;
-    if operation.kind != "copy_import" {
-        store.remove_hash(source)?;
+    operation.status = "completed".into();
+    store.commit_file_operation(doc, operation)?;
+    if let Err(error) = clean_temporary(operation) {
+        // A cleanup problem must not turn a successfully committed move into a
+        // failed/pending document. The next startup can retry verified cleanup.
+        tracing::warn!("Completed transfer staging cleanup: {error:#}");
     }
-    store.index_hash(destination, &operation.hash)?;
-    stage(store, operation, "completed")?;
-    clean_temporary(operation)?;
     Ok(())
 }
 
@@ -343,8 +363,8 @@ fn clean_temporary(operation: &Operation) -> Result<()> {
     Ok(())
 }
 
-/// Recover only journal-proven finalized writes. Ambiguous pre-finalization
-/// crashes retain the source and both candidates for explicit manual review.
+/// Finalize verified writes, or cancel an interrupted transfer when its intact
+/// original is still present. Existing destination files are never overwritten.
 pub fn recover(store: &Store) -> Result<()> {
     let warnings = recover_with_warnings(store)?;
     ensure!(warnings.is_empty(), "{}", warnings.join("\n"));
@@ -389,9 +409,14 @@ fn recover_operations(
                     .into_iter()
                     .find(|doc| doc.id == operation.document_id)
                     .context("Journal document is missing")?;
-                finish(store, &mut operation, &mut document)?;
+                if let Err(error) = finish(store, &mut operation, &mut document)
+                    && !cancel_to_intact_source(store, &mut operation)?
+                {
+                    return Err(error);
+                }
             } else if Path::new(&operation.destination).exists() {
-                bail!(
+                ensure!(
+                    cancel_to_intact_source(store, &mut operation)?,
                     "Ambiguous interrupted operation {}; source retained for manual review",
                     operation.id
                 );
@@ -400,8 +425,10 @@ fn recover_operations(
                     hash_file(Path::new(&operation.source))? == operation.hash,
                     "Interrupted source changed"
                 );
-                clean_temporary(&operation)?;
-                stage(store, &mut operation, "aborted")?;
+                ensure!(
+                    cancel_to_intact_source(store, &mut operation)?,
+                    "Interrupted source is unavailable"
+                );
             }
             Ok(())
         })();
@@ -412,6 +439,43 @@ fn recover_operations(
     Ok(warnings)
 }
 
+fn cancel_to_intact_source(store: &Store, operation: &mut Operation) -> Result<bool> {
+    let source = Path::new(&operation.source);
+    if crate::index::is_reparse(source)
+        || !hash_file(source).is_ok_and(|hash| hash == operation.hash)
+    {
+        return Ok(false);
+    }
+    canonical_directory(source.parent().context("Source requires a parent")?)?;
+    let Some(mut doc) = store.document(&operation.document_id)? else {
+        return Ok(false);
+    };
+    if doc.current_hash != operation.hash
+        || ![operation.source.as_str(), operation.destination.as_str()].contains(&doc.path.as_str())
+    {
+        return Ok(false);
+    }
+    let warning = "An interrupted transfer was cancelled automatically. The unchanged original was retained; any existing destination file was left untouched.";
+    doc.path = operation.source.clone();
+    doc.status = if doc.metadata.is_some() && !doc.names.is_empty() {
+        "ready_to_file"
+    } else {
+        "queued"
+    }
+    .into();
+    doc.error = None;
+    doc.attempts = 0;
+    doc.retry_after = 0;
+    if !doc.processing_warnings.iter().any(|text| text == warning) {
+        doc.processing_warnings.push(warning.into());
+    }
+    operation.status = "aborted".into();
+    store.commit_file_operation(&doc, operation)?;
+    if let Err(error) = clean_temporary(operation) {
+        tracing::warn!("Cancelled transfer staging retained: {error:#}");
+    }
+    Ok(true)
+}
 pub fn undo(store: &Store, operation_id: &str) -> Result<()> {
     let mut operation = store
         .operations()?
@@ -614,29 +678,112 @@ mod tests {
 
     #[test]
     fn recover_finalized_and_ambiguous_journals() -> Result<()> {
-        let (directory, store, document) = fixture()?;
-        let destination = directory.path().join("target.pdf");
-        let mut operation = Operation {
+        for finalized in [false, true] {
+            let (directory, store, document) = fixture()?;
+            let destination = directory.path().join("target.pdf");
+            let operation = Operation {
+                id: uuid::Uuid::new_v4().to_string(),
+                document_id: document.id.clone(),
+                kind: "move".into(),
+                source: document.path.clone(),
+                destination: destination.to_string_lossy().into(),
+                hash: document.current_hash.clone(),
+                status: if finalized { "finalized" } else { "copied" }.into(),
+                timestamp: chrono::Utc::now().to_rfc3339(),
+            };
+            fs::copy(&document.path, temporary(&operation)?)?;
+            fs::hard_link(temporary(&operation)?, &destination)?;
+            store.save_operation(&operation)?;
+            recover(&store)?;
+            assert_eq!(Path::new(&document.path).exists(), !finalized);
+            assert_eq!(
+                store.documents()?[0].path,
+                if finalized {
+                    operation.destination
+                } else {
+                    operation.source
+                }
+            );
+            assert_eq!(
+                store.operations()?[0].status,
+                if finalized { "completed" } else { "aborted" }
+            );
+            assert!(!temporary(&store.operations()?[0])?.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_destination_cancels_stuck_move_without_touching_either_pdf() -> Result<()> {
+        let (directory, store, mut doc) = fixture()?;
+        doc.status = "failed".into();
+        doc.error = Some("Finalized destination changed; source retained".into());
+        doc.metadata = Some(crate::model::Metadata::default());
+        doc.names = vec!["source.pdf".into()];
+        store.save(&doc)?;
+        let destination = directory.path().join("already-edited.pdf");
+        fs::write(
+            &destination,
+            b"A different destination edited outside ScanPilot",
+        )?;
+        let operation = Operation {
             id: uuid::Uuid::new_v4().to_string(),
-            document_id: document.id.clone(),
+            document_id: doc.id.clone(),
             kind: "move".into(),
-            source: document.path.clone(),
+            source: doc.path.clone(),
             destination: destination.to_string_lossy().into(),
-            hash: document.current_hash.clone(),
-            status: "copied".into(),
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            hash: doc.current_hash.clone(),
+            status: "finalized".into(),
+            timestamp: "fixture".into(),
         };
-        fs::copy(&document.path, temporary(&operation)?)?;
-        fs::hard_link(temporary(&operation)?, &destination)?;
-        store.save_operation(&operation)?;
-        assert!(recover(&store).is_err());
-        assert!(Path::new(&document.path).exists());
-        operation.status = "finalized".into();
         store.save_operation(&operation)?;
         recover(&store)?;
-        assert!(!Path::new(&document.path).exists());
-        assert_eq!(store.documents()?[0].path, operation.destination);
-        assert_eq!(store.operations()?[0].status, "completed");
+        let restored = store.document(&doc.id)?.unwrap();
+        assert_eq!(restored.path, doc.path);
+        assert_eq!(restored.status, "ready_to_file");
+        assert!(restored.error.is_none());
+        assert!(!restored.processing_warnings.is_empty());
+        assert_eq!(hash_file(Path::new(&doc.path))?, doc.current_hash);
+        assert_eq!(
+            fs::read(&destination)?,
+            b"A different destination edited outside ScanPilot"
+        );
+        assert_eq!(store.operations()?[0].status, "aborted");
+        recover(&store)?; // Idempotent across restarts.
+        let mut restored = store.document(&doc.id)?.unwrap();
+        move_document(
+            &store,
+            &mut restored,
+            &directory.path().join("free-name.pdf"),
+            "move",
+        )?;
+        assert_eq!(restored.status, "filed");
+        assert_eq!(
+            fs::read(&destination)?,
+            b"A different destination edited outside ScanPilot"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_never_discards_unverified_external_changes() -> Result<()> {
+        let (directory, store, doc) = fixture()?;
+        let destination = directory.path().join("target.pdf");
+        fs::write(&destination, b"External destination")?;
+        fs::write(&doc.path, b"External source")?;
+        store.save_operation(&Operation {
+            id: uuid::Uuid::new_v4().to_string(),
+            document_id: doc.id.clone(),
+            kind: "move".into(),
+            source: doc.path.clone(),
+            destination: destination.to_string_lossy().into(),
+            hash: doc.current_hash.clone(),
+            status: "finalized".into(),
+            timestamp: "fixture".into(),
+        })?;
+        assert!(recover(&store).is_err());
+        assert_eq!(fs::read(&doc.path)?, b"External source");
+        assert_eq!(fs::read(&destination)?, b"External destination");
         Ok(())
     }
 

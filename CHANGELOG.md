@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1 — Automatically cancel interrupted transfers
+
+- Cancel stuck transfers automatically when the original still matches its recorded hash, retaining different destination files untouched.
+- Commit document paths, terminal journal outcomes and hash indexes in one SQLite transaction.
+- Resolve failed transfer attempts immediately; staging cleanup no longer turns an already completed move into a failed document.
+
 ## 0.5.0 — File documents independently of OCR
 
 - Allow explicit and batch filing without successful OCR, metadata, suggested names or completed analysis.

@@ -2108,15 +2108,10 @@ mod tests {
                 assert!(!source.exists());
                 assert_eq!(worker.store.operations()?[0].status, "completed");
             } else {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("cannot be recovered safely")
-                );
+                result?;
                 assert!(source.exists());
-                assert_eq!(worker.find(&doc.id)?.status, "failed");
-                assert_eq!(worker.store.operations()?[0].status, "copied");
+                assert_eq!(worker.find(&doc.id)?.status, "queued");
+                assert_eq!(worker.store.operations()?[0].status, "aborted");
             }
             assert_eq!(fs::read(&destination)?, pdf_bytes('R'));
         }

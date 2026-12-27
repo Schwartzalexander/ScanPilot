@@ -6,6 +6,7 @@ use std::{path::Path, sync::Mutex};
 /// One serialized SQLite connection; all durable filesystem intents live here.
 pub struct Store {
     connection: Mutex<Connection>,
+    directory: std::path::PathBuf,
 }
 
 impl Store {
@@ -49,7 +50,16 @@ impl Store {
         }
         Ok(Self {
             connection: Mutex::new(connection),
+            directory: std::fs::canonicalize(
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new(".")),
+            )?,
         })
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
@@ -140,6 +150,37 @@ impl Store {
              ON CONFLICT(id) DO UPDATE SET body=excluded.body",
             params![operation.id, serde_json::to_string(operation)?],
         )?;
+        Ok(())
+    }
+
+    /// Commit the profile, journal outcome and hash index together. A crash must
+    /// never leave a new profile coupled to a still-pending transfer.
+    pub fn commit_file_operation(&self, document: &Document, operation: &Operation) -> Result<()> {
+        ensure!(
+            matches!(operation.status.as_str(), "completed" | "aborted"),
+            "Operation must be terminal"
+        );
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO documents(id,body) VALUES(?1,?2)
+             ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+            params![document.id, serde_json::to_string(document)?],
+        )?;
+        transaction.execute(
+            "INSERT INTO operations(id,body) VALUES(?1,?2)
+             ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+            params![operation.id, serde_json::to_string(operation)?],
+        )?;
+        if operation.status == "completed" && operation.kind != "copy_import" {
+            transaction.execute("DELETE FROM file_hashes WHERE path=?1", [&operation.source])?;
+        }
+        transaction.execute(
+            "INSERT INTO file_hashes(path,hash) VALUES(?1,?2)
+             ON CONFLICT(path) DO UPDATE SET hash=excluded.hash",
+            params![document.path, document.current_hash],
+        )?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -241,6 +282,37 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_journal_commit_cannot_partially_update_a_document() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("state.db"))?;
+        let mut doc = Document::new(&dir.path().join("source.pdf"), "fixture".into());
+        store.save(&doc)?;
+        store.index_hash(Path::new(&doc.path), &doc.current_hash)?;
+        let original = doc.path.clone();
+        let mut op = Operation {
+            id: uuid::Uuid::new_v4().to_string(),
+            document_id: doc.id.clone(),
+            kind: "move".into(),
+            source: original.clone(),
+            destination: dir.path().join("target.pdf").to_string_lossy().into(),
+            hash: doc.current_hash.clone(),
+            status: "finalized".into(),
+            timestamp: "fixture".into(),
+        };
+        store.save_operation(&op)?;
+        store.lock()?.execute_batch(
+            "CREATE TRIGGER reject_journal_update BEFORE UPDATE ON operations
+             BEGIN SELECT RAISE(FAIL,'Injected commit failure'); END;",
+        )?;
+        doc.path = op.destination.clone();
+        op.status = "completed".into();
+        assert!(store.commit_file_operation(&doc, &op).is_err());
+        assert_eq!(store.document(&doc.id)?.unwrap().path, original);
+        assert_eq!(store.operations()?[0].status, "finalized");
+        Ok(())
+    }
 
     #[test]
     fn forgetting_history_removes_only_its_profile_chat_and_completed_operations() -> Result<()> {

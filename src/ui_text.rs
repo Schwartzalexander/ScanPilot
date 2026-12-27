@@ -31,6 +31,12 @@ pub fn tr(text: &str) -> &str {
             "Explicitly approve creating the suggested folder.",
         ),
         "Move to archive" => ("Ins Archiv verschieben", "Move to archive"),
+        "An interrupted transfer was cancelled automatically. The unchanged original was retained; any existing destination file was left untouched." => {
+            (
+                "Ein unterbrochener Verschiebevorgang wurde automatisch zurückgenommen. Das unveränderte Original ist erhalten; eine vorhandene Zieldatei wurde nicht verändert.",
+                "An interrupted transfer was cancelled automatically. The unchanged original was retained; any existing destination file was left untouched.",
+            )
+        }
         "Document cannot be moved" => (
             "Dokument kann nicht verschoben werden",
             "Document cannot be moved",
