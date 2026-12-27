@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0 — Refined title bar and application menu
+
+- Replace text-glyph window controls with uniform vector icons in equally sized buttons near the right edge.
+- Move File commands into the ScanPilot application menu and add an About dialog with version, GitHub and aSchwartz.de links.
+- Rename the document History navigation and heading to Archive.
+- Replace the text pause action with a two-bar toggle; amber indicates paused monitoring.
+
 ## 0.8.0 — Collapsible PDF preview
 
 - Close the PDF preview with the top-right X button to free space for the document table.

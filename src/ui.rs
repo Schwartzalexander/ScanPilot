@@ -370,6 +370,7 @@ struct App {
     models: Vec<String>,
     model_discovery: Option<Receiver<std::result::Result<Vec<String>, String>>>,
     settings: bool,
+    about: bool,
     raw_editor: bool,
     settings_category: usize,
     plan: Vec<Plan>,
@@ -483,6 +484,7 @@ impl App {
             models: vec![],
             model_discovery: None,
             settings,
+            about: false,
             raw_editor: false,
             settings_category: 0,
             plan: vec![],
@@ -936,70 +938,80 @@ impl App {
     }
 
     fn toolbar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let title = ui.add(
-                    egui::Label::new(egui::RichText::new("ScanPilot").strong())
-                        .sense(egui::Sense::click_and_drag()),
-                );
-                if title.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-                ui.menu_button(tr("File"), |ui| {
-                    if ui.button(tr("Settings")).clicked() {
-                        self.begin_settings();
-                        ui.close();
-                    }
-                    if ui.button(tr("Open inbox folder")).clicked() {
-                        Self::open(&self.config.inbox.path);
-                        ui.close();
-                    }
-                    if ui.button(tr("Refresh index")).clicked() {
-                        self.send(Command::Refresh);
-                        ui.close();
-                    }
-                    if ui.button(tr("Operation history")).clicked() {
-                        self.view = View::Operations;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button(tr("Exit")).clicked() {
-                        self.request_exit();
-                        ui.close();
-                    }
-                });
-                ui.selectable_value(&mut self.view, View::Inbox, tr("Inbox"));
-                ui.selectable_value(&mut self.view, View::History, tr("History"));
-                ui.selectable_value(&mut self.view, View::Test, tr("Test mode"));
-                if ui
-                    .button(tr(if self.paused { "Resume" } else { "Pause" }))
+        egui::TopBottomPanel::top("toolbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(ctx.style().visuals.panel_fill)
+                    .inner_margin(egui::Margin {
+                        left: 8,
+                        right: 3,
+                        top: 3,
+                        bottom: 3,
+                    }),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.menu_button(egui::RichText::new("ScanPilot").strong(), |ui| {
+                        if ui.button(tr("Settings")).clicked() {
+                            self.begin_settings();
+                            ui.close();
+                        }
+                        if ui.button(tr("Open inbox folder")).clicked() {
+                            Self::open(&self.config.inbox.path);
+                            ui.close();
+                        }
+                        if ui.button(tr("Refresh index")).clicked() {
+                            self.send(Command::Refresh);
+                            ui.close();
+                        }
+                        if ui.button(tr("Operation history")).clicked() {
+                            self.view = View::Operations;
+                            ui.close();
+                        }
+                        if ui.button(tr("About")).clicked() {
+                            self.about = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(tr("Exit")).clicked() {
+                            self.request_exit();
+                            ui.close();
+                        }
+                    });
+                    ui.selectable_value(&mut self.view, View::Inbox, tr("Inbox"));
+                    ui.selectable_value(&mut self.view, View::History, tr("Archive"));
+                    ui.selectable_value(&mut self.view, View::Test, tr("Test mode"));
+                    if crate::ui_chrome::button(
+                        ui,
+                        crate::ui_chrome::Icon::Pause(self.paused),
+                        tr(if self.paused {
+                            "Monitoring paused — click to resume"
+                        } else {
+                            "Monitoring active — click to pause"
+                        }),
+                    )
                     .clicked()
-                {
-                    self.send(Command::Pause(!self.paused));
-                }
-                let drag = ui.allocate_response(
-                    egui::vec2((ui.available_width() - 100.0).max(0.0), 24.0),
-                    egui::Sense::click_and_drag(),
-                );
-                if drag.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-                if drag.double_clicked() {
-                    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                }
-                if ui.button("—").clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                }
-                if ui.button("□").clicked() {
-                    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                }
-                if ui.button("×").clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                    {
+                        self.send(Command::Pause(!self.paused));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        crate::ui_chrome::window_controls(ui, ctx);
+                        let drag = ui.allocate_response(
+                            egui::vec2(ui.available_width().max(0.0), 32.0),
+                            egui::Sense::click_and_drag(),
+                        );
+                        if drag.is_pointer_button_down_on()
+                            && ui.input(|i| i.pointer.primary_pressed())
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                        if drag.double_clicked() {
+                            let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                        }
+                    });
+                });
             });
-        });
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let ready = self
@@ -2497,10 +2509,10 @@ impl App {
     }
 
     fn history(&mut self, ui: &mut egui::Ui) {
-        ui.heading(tr("History"));
+        ui.heading(tr("Archive"));
         ui.add(
             egui::TextEdit::singleline(&mut self.search)
-                .hint_text(tr("Filter history…"))
+                .hint_text(tr("Filter archive…"))
                 .desired_width(f32::INFINITY),
         );
         self.delete_selected_button(ui, true);
@@ -2536,6 +2548,29 @@ impl App {
                 self.inbox(ui);
             }
         });
+    }
+
+    fn about_window(&mut self, ctx: &egui::Context) {
+        egui::Window::new(tr("About ScanPilot"))
+            .open(&mut self.about)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.heading("ScanPilot");
+                ui.label(
+                    egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                        .size(20.0)
+                        .strong(),
+                );
+                ui.separator();
+                ui.hyperlink_to(
+                    "GitHub · ScanPilot",
+                    "https://github.com/Schwartzalexander/ScanPilot",
+                );
+                ui.hyperlink_to("aSchwartz.de", "https://aSchwartz.de");
+                ui.small("AGPL-3.0-or-later");
+            });
     }
 
     fn operation_history(&mut self, ui: &mut egui::Ui) {
@@ -3254,6 +3289,7 @@ impl eframe::App for App {
             }
         }
         self.settings_window(ctx);
+        self.about_window(ctx);
         self.plan_window(ctx);
         self.import_window(ctx);
         self.document_windows(ctx);
@@ -3922,6 +3958,7 @@ mod tests {
             models: vec!["local:latest".into()],
             model_discovery: None,
             settings: false,
+            about: false,
             raw_editor: false,
             settings_category: 0,
             plan: vec![],
@@ -4082,13 +4119,26 @@ mod tests {
         for width in [760.0, 1440.0] {
             let output = ctx.run(raw_frame(width, 600.0, vec![]), |ctx| app.toolbar(ctx));
             let title = text_position(&output, "ScanPilot");
-            let close = text_position(&output, "×");
-            assert!((title.y - close.y).abs() < 8.0);
-            assert!(close.x < width);
+            assert!(title.y < 30.0);
             assert!(
                 !rendered_text(output)
                     .iter()
                     .any(|t| t == tr("Refresh index"))
+            );
+            let output = ctx.run(
+                raw_frame(
+                    width,
+                    600.0,
+                    pointer_click(egui::pos2(width - 25.0, 19.0), egui::PointerButton::Primary),
+                ),
+                |ctx| app.toolbar(ctx),
+            );
+            assert!(
+                output.viewport_output.values().any(|o| o
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c, egui::ViewportCommand::Close))),
+                "The close button must be right-aligned"
             );
         }
         let pos = egui::pos2(600.0, 16.0);
@@ -4177,6 +4227,119 @@ mod tests {
                 .show(ctx, |ui| app.preview(ui, ctx));
         });
         assert!(app.zoom > 1.0);
+    }
+
+    #[test]
+    fn application_menu_contains_previous_commands_and_opens_about_with_real_version_and_links() {
+        set_language("en");
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, events| {
+            ctx.run(raw_frame(1000.0, 700.0, events), |ctx| {
+                app.toolbar(ctx);
+                app.about_window(ctx);
+            })
+        };
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        let texts = rendered_text(output.clone());
+        assert!(texts.iter().any(|t| t == "Archive"));
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == "File" || t == "History" || t == "Pause" || t == "Resume")
+        );
+        frame(
+            &mut app,
+            pointer_click(
+                text_position(&output, "ScanPilot"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        let output = frame(&mut app, vec![]);
+        for expected in [
+            "Settings",
+            "Open inbox folder",
+            "Refresh index",
+            "Operation history",
+            "About",
+            "Exit",
+        ] {
+            assert!(
+                rendered_text(output.clone()).iter().any(|t| t == expected),
+                "Missing {expected}"
+            );
+        }
+        frame(
+            &mut app,
+            pointer_click(
+                text_position(&output, "About"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert!(app.about);
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        let texts = rendered_text(output.clone());
+        for expected in [
+            "About ScanPilot",
+            &format!("Version {}", env!("CARGO_PKG_VERSION")),
+            "GitHub · ScanPilot",
+            "aSchwartz.de",
+        ] {
+            assert!(texts.iter().any(|t| t == expected), "Missing {expected}");
+        }
+        let output = frame(
+            &mut app,
+            pointer_click(
+                text_position(&output, "aSchwartz.de"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert!(output.platform_output.commands.iter().any(|command|
+            matches!(command, egui::OutputCommand::OpenUrl(url) if url.url == "https://aSchwartz.de")));
+        let output = frame(&mut app, vec![]);
+        let output = frame(
+            &mut app,
+            pointer_click(
+                text_position(&output, "GitHub · ScanPilot"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert!(output.platform_output.commands.iter().any(|command|
+            matches!(command, egui::OutputCommand::OpenUrl(url) if url.url == "https://github.com/Schwartzalexander/ScanPilot")));
+    }
+
+    #[test]
+    fn pause_icon_dispatches_both_states_and_shows_amber_only_while_paused() {
+        set_language("en");
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        let (sender, commands) = mpsc::channel();
+        app.engine.sender = sender;
+        let ctx = egui::Context::default();
+        let amber = egui::Color32::from_rgb(242, 176, 52);
+        for paused in [false, true] {
+            app.paused = paused;
+            let output = ctx.run(raw_frame(1000.0, 600.0, vec![]), |ctx| app.toolbar(ctx));
+            let test_mode = text_position(&output, "Test mode");
+            let position = test_mode + egui::vec2(80.0, 0.0);
+            assert_eq!(
+                output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Rect(rect) if rect.fill == amber)),
+                paused
+            );
+            let _ = ctx.run(
+                raw_frame(
+                    1000.0,
+                    600.0,
+                    pointer_click(position, egui::PointerButton::Primary),
+                ),
+                |ctx| app.toolbar(ctx),
+            );
+            assert!(matches!(commands.try_recv(), Ok(Command::Pause(value)) if value != paused));
+        }
     }
 
     #[test]
