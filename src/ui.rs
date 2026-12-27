@@ -389,6 +389,7 @@ struct App {
     preview_target: Option<((PathBuf, usize, u32), Instant)>,
     preview_image: Option<egui::TextureHandle>,
     preview_pending: bool,
+    preview_visible: bool,
     exit_requested: bool,
     exit_started: bool,
     first_frame: bool,
@@ -501,6 +502,10 @@ impl App {
             preview_target: None,
             preview_image: None,
             preview_pending: false,
+            preview_visible: cc
+                .storage
+                .and_then(|s| s.get_string("preview_visible"))
+                .is_none_or(|value| value != "false"),
             exit_requested: false,
             exit_started: false,
             first_frame: true,
@@ -704,6 +709,7 @@ impl App {
                 }
                 Event::TestResult(document) => {
                     self.test_busy = false;
+                    self.preview_visible = true;
                     self.test_result = Some(document);
                     self.page = 0;
                     self.preview_key = None;
@@ -739,7 +745,7 @@ impl App {
                     let improves_image = self.preview_loaded.as_ref().is_none_or(|loaded| {
                         loaded.0 != path || loaded.1 != page || loaded.2 <= key.2
                     }) || self.preview_image.is_none();
-                    if current_page && improves_image {
+                    if self.preview_visible && current_page && improves_image {
                         let size = [image.width() as usize, image.height() as usize];
                         let pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
                         self.preview_image = Some(ctx.load_texture(
@@ -896,6 +902,37 @@ impl App {
                 destination: doc.destinations.first().cloned(),
                 approve_new: false,
             })
+    }
+
+    fn open_preview(&mut self, doc: &Document) {
+        if self.focused.as_ref() != Some(&doc.id) {
+            self.page = 0;
+            self.preview_key = None;
+            self.preview_target = None;
+            self.preview_image = None;
+            self.preview_loaded = None;
+        }
+        self.focused = Some(doc.id.clone());
+        self.preview_visible = true;
+    }
+
+    fn close_preview(&mut self) {
+        self.preview_visible = false;
+        self.preview_key = None;
+        self.preview_target = None;
+        self.preview_image = None;
+        self.preview_loaded = None;
+        self.preview_pending = false;
+    }
+
+    fn filename_cell(&mut self, ui: &mut egui::Ui, doc: &Document, name: &str) {
+        if ui
+            .add(egui::Button::selectable(self.focused.as_ref() == Some(&doc.id), name).truncate())
+            .on_hover_text(name)
+            .clicked()
+        {
+            self.open_preview(doc);
+        }
     }
 
     fn toolbar(&mut self, ctx: &egui::Context) {
@@ -1755,30 +1792,13 @@ impl App {
                         for column in &preferences.order {
                             row.col(|ui| match column {
                                 DocumentColumn::Original => {
-                                    if history {
-                                        selectable_cell(ui, &doc.original_name);
-                                        return;
-                                    }
-                                    let response = ui
-                                        .add(
-                                            egui::Button::selectable(
-                                                self.focused.as_ref() == Some(&doc.id),
-                                                &doc.original_name,
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(&doc.original_name);
-                                    if response.clicked() {
-                                        self.focused = Some(doc.id.clone());
-                                        self.page = 0;
-                                        self.preview_key = None;
-                                        self.preview_image = None;
-                                    }
+                                    self.filename_cell(ui, &doc, &doc.original_name);
                                 }
                                 DocumentColumn::Filename => {
                                     if history {
-                                        selectable_cell(
+                                        self.filename_cell(
                                             ui,
+                                            &doc,
                                             &Path::new(&doc.path)
                                                 .file_name()
                                                 .unwrap_or_default()
@@ -1788,7 +1808,7 @@ impl App {
                                     }
                                     let current = self.choice(&doc).name.clone();
                                     let mut name = current.clone();
-                                    egui::ComboBox::from_id_salt(("name", &doc.id))
+                                    let response = egui::ComboBox::from_id_salt(("name", &doc.id))
                                         .selected_text(&name)
                                         .width(ui.available_width().max(0.0))
                                         .show_ui(ui, |ui| {
@@ -1800,6 +1820,9 @@ impl App {
                                                 );
                                             }
                                         });
+                                    if response.response.clicked() {
+                                        self.open_preview(&doc);
+                                    }
                                     if name != current {
                                         self.choice(&doc).name = name.clone();
                                         self.send(Command::Rename {
@@ -1975,7 +1998,7 @@ impl App {
         egui::ScrollArea::vertical()
             .id_salt("details-scroll")
             .show(ui, |ui| {
-                ui.label(&doc.original_name);
+                self.filename_cell(ui, &doc, &doc.original_name);
                 self.document_actions(ui, &doc);
                 show_processing_notices(ui, &doc);
                 ui.heading(tr("Filename"));
@@ -2093,7 +2116,21 @@ impl App {
             });
             self.zoom = (self.zoom * factor).clamp(0.25, 3.0);
         }
-        ui.heading(tr("PDF preview"));
+        ui.horizontal(|ui| {
+            ui.heading(tr("PDF preview"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_sized([26.0, 24.0], egui::Button::new("×"))
+                    .on_hover_text(tr("Close PDF preview"))
+                    .clicked()
+                {
+                    self.close_preview();
+                }
+            });
+        });
+        if !self.preview_visible {
+            return;
+        }
         let Some(doc) = self.current_document() else {
             ui.label(tr("No document selected."));
             return;
@@ -2481,6 +2518,24 @@ impl App {
             .collect();
         self.sort_documents(&mut docs, true);
         self.document_table(ui, docs, true);
+    }
+
+    fn document_view(&mut self, ctx: &egui::Context) {
+        if self.preview_visible {
+            let preview = egui::TopBottomPanel::bottom("inbox-preview")
+                .resizable(true)
+                .default_height(self.preview_height)
+                .height_range(140.0..=ctx.content_rect().height() * 0.75)
+                .show(ctx, |ui| self.preview(ui, ctx));
+            self.preview_height = preview.response.rect.height();
+        }
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if self.view == View::History {
+                self.history(ui);
+            } else {
+                self.inbox(ui);
+            }
+        });
     }
 
     fn operation_history(&mut self, ui: &mut egui::Ui) {
@@ -3161,19 +3216,7 @@ impl eframe::App for App {
         if self.view == View::Operations {
             egui::CentralPanel::default().show(ctx, |ui| self.operation_history(ui));
         } else if matches!(self.view, View::Inbox | View::History) {
-            let preview = egui::TopBottomPanel::bottom("inbox-preview")
-                .resizable(true)
-                .default_height(self.preview_height)
-                .height_range(140.0..=ctx.content_rect().height() * 0.75)
-                .show(ctx, |ui| self.preview(ui, ctx));
-            self.preview_height = preview.response.rect.height();
-            egui::CentralPanel::default().show(ctx, |ui| {
-                if self.view == View::History {
-                    self.history(ui);
-                } else {
-                    self.inbox(ui);
-                }
-            });
+            self.document_view(ctx);
         } else {
             let width = ctx.content_rect().width();
             // Read-only sample results retain a compact, responsive comparison layout.
@@ -3189,13 +3232,19 @@ impl eframe::App for App {
                         self.details(ui);
                     });
                 self.details_width = response.response.rect.width();
-                egui::CentralPanel::default().show(ctx, |ui| self.preview(ui, ctx));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if self.preview_visible {
+                        self.preview(ui, ctx);
+                    }
+                });
             } else {
-                egui::TopBottomPanel::bottom("compact-preview")
-                    .resizable(true)
-                    .default_height(270.0)
-                    .height_range(140.0..=600.0)
-                    .show(ctx, |ui| self.preview(ui, ctx));
+                if self.preview_visible {
+                    egui::TopBottomPanel::bottom("compact-preview")
+                        .resizable(true)
+                        .default_height(270.0)
+                        .height_range(140.0..=600.0)
+                        .show(ctx, |ui| self.preview(ui, ctx));
+                }
                 egui::CentralPanel::default().show(ctx, |ui| {
                     if self.view == View::Test {
                         self.test_toolbar(ui);
@@ -3302,6 +3351,7 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string("details_width", self.details_width.to_string());
         storage.set_string("preview_height", self.preview_height.to_string());
+        storage.set_string("preview_visible", self.preview_visible.to_string());
         storage.set_string(
             "inbox_table",
             serde_json::to_string(&self.tables[0]).unwrap(),
@@ -3891,6 +3941,7 @@ mod tests {
             preview_target: None,
             preview_image: None,
             preview_pending: false,
+            preview_visible: true,
             exit_requested: false,
             exit_started: false,
             first_frame: false,
@@ -4302,12 +4353,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(dir.path().to_owned());
         app.preview_height = 537.0;
+        app.close_preview();
         resize_columns(&mut app.tables[0].weights, 1, 0.12);
         app.tables[0].reorder(DocumentColumn::Created, DocumentColumn::Original);
         app.tables[1].reorder(DocumentColumn::Ocr, DocumentColumn::Path);
         let mut storage = MemoryStorage::default();
         eframe::App::save(&mut app, &mut storage);
         assert_eq!(storage.0["preview_height"].parse::<f32>().unwrap(), 537.0);
+        assert_eq!(storage.0["preview_visible"], "false");
         assert_eq!(TablePreferences::load(Some(&storage), false), app.tables[0]);
         assert_eq!(TablePreferences::load(Some(&storage), true), app.tables[1]);
         storage.set_string("inbox_table", "{\"order\":[]}".into());
@@ -4449,6 +4502,90 @@ mod tests {
             assert_eq!(image.size, [size as usize, size as usize]);
             assert!(image.pixels.iter().any(|pixel| pixel.a() > 0));
         }
+    }
+
+    #[test]
+    fn preview_x_hides_panel_and_filenames_reopen_it_in_both_tables() {
+        set_language("en");
+        for history in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = test_app(dir.path().to_owned());
+            app.view = if history { View::History } else { View::Inbox };
+            let path = dir.path().join("Preview.pdf");
+            if !history {
+                std::fs::write(&path, b"fixture").unwrap();
+            }
+            let mut doc = Document::new(&path, "fixture".into());
+            doc.original_name = "Original.pdf".into();
+            app.documents.push(doc.clone());
+            app.open_preview(&doc);
+            let ctx = egui::Context::default();
+            let frame = |app: &mut App, events| {
+                ctx.run(raw_frame(1200.0, 900.0, events), |ctx| {
+                    app.document_view(ctx)
+                })
+            };
+            frame(&mut app, vec![]);
+            let output = frame(&mut app, vec![]);
+            let close = text_position(&output, "×");
+            assert!(close.x > 1150.0);
+            assert!((close.y - text_position(&output, "PDF preview").y).abs() < 12.0);
+            frame(&mut app, pointer_click(close, egui::PointerButton::Primary));
+            assert!(!app.preview_visible);
+            assert!(app.preview_image.is_none());
+            let output = frame(&mut app, vec![]);
+            assert!(
+                !rendered_text(output.clone())
+                    .iter()
+                    .any(|t| t == "PDF preview")
+            );
+            let filename = text_position(&output, "Original.pdf");
+            frame(
+                &mut app,
+                pointer_click(filename, egui::PointerButton::Primary),
+            );
+            assert!(app.preview_visible);
+            assert_eq!(app.focused.as_deref(), Some(doc.id.as_str()));
+            let output = frame(&mut app, vec![]);
+            assert!(rendered_text(output).iter().any(|t| t == "PDF preview"));
+            app.close_preview();
+            let output = frame(&mut app, vec![]);
+            frame(
+                &mut app,
+                pointer_click(
+                    text_position(&output, "Preview.pdf"),
+                    egui::PointerButton::Primary,
+                ),
+            );
+            assert!(
+                app.preview_visible,
+                "Current filenames also reopen the preview"
+            );
+        }
+    }
+
+    #[test]
+    fn a_closed_preview_ignores_late_render_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        let doc = Document::new(&dir.path().join("Missing.pdf"), "fixture".into());
+        app.documents.push(doc.clone());
+        app.open_preview(&doc);
+        app.close_preview();
+        let (events, receiver) = mpsc::channel();
+        app.engine.receiver = receiver;
+        events
+            .send(Event::PreviewReady {
+                path: PathBuf::from(&doc.path),
+                page: 1,
+                zoom: 1.0,
+                image: image::RgbaImage::new(1, 1),
+            })
+            .unwrap();
+        app.drain(&egui::Context::default());
+        assert!(app.preview_image.is_none());
+        assert!(!app.preview_visible);
+        assert!(!app.preview_pending);
     }
 
     #[test]

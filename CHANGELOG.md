@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 — Collapsible PDF preview
+
+- Close the PDF preview with the top-right X button to free space for the document table.
+- Reopen it by clicking an original/current filename in either table or the read-only test details.
+- Retain preview visibility in the profile and ignore late image uploads while the preview is closed.
+
 ## 0.7.0 — Sortable, customizable document tables
 
 - Sort inbox and archive tables by clicking any column header, with ascending/descending indicators.

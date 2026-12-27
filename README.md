@@ -68,6 +68,7 @@ header to reorder columns, or drag its right edge to resize it. Each table's
 layout and sort order are stored separately in the profile's `window.ron`.
 Creation dates use the original file's creation timestamp when available and
 remain attached to the document after rewriting or filing; unknown dates show `—`.
+The X above the PDF preview closes it; clicking a filename opens it again.
 
 - Existing and newly arriving PDFs are processed after writes settle.
 - OCR runs on every page, including PDFs with an existing text layer.

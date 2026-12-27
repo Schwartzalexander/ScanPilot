@@ -22,6 +22,7 @@ pub fn tr(text: &str) -> &str {
         ),
         "Original filename" => ("Original-Dateiname", "Original filename"),
         "Creation date" => ("Erstellungsdatum", "Creation date"),
+        "Close PDF preview" => ("PDF-Vorschau schließen", "Close PDF preview"),
         "No archive entries." => ("Archiv ist leer.", "No archive entries."),
         "No documents in the inbox." => ("Posteingang ist leer.", "No documents in the inbox."),
         "Click to sort; drag to reorder columns" => (
