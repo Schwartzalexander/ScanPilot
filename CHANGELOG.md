@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.5 — Retry directly from OCR details
+
+- Add Retry for failed processing and Retry OCR correction for fresh-OCR fallback directly above the saved page text.
+- Refresh open OCR details from worker snapshots and display retry progress and errors in the dialog.
+- Explicit retries check only the selected document's interrupted journal operations, using existing verified recovery rules; ambiguous operations remain blocked without overwriting files.
+- Never reprocess a document whose interrupted move has already been safely finalized into the archive.
+
 ## 0.4.4 — Separate structured metadata windows
 
 - Open structured metadata from the document context menu in a separate native window instead of a submenu.

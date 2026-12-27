@@ -103,6 +103,12 @@ struct MetadataWindow {
     text: String,
 }
 
+#[derive(Default)]
+struct OcrRetryState {
+    busy: bool,
+    error: Option<String>,
+}
+
 impl MetadataWindow {
     fn update(&mut self, doc: &Document) -> bool {
         let title = document_window_title(doc);
@@ -397,6 +403,7 @@ struct App {
     windows_stopping: Arc<AtomicBool>,
     startup_windows: StartupWindows,
     ocr_dialog: Option<Document>,
+    ocr_retry_state: HashMap<String, OcrRetryState>,
     rename_dialog: Option<(String, String)>,
     _gui_activation: Option<crate::platform::GuiActivationGuard>,
 }
@@ -516,6 +523,7 @@ impl App {
             windows_stopping: Arc::new(AtomicBool::new(false)),
             startup_windows,
             ocr_dialog: None,
+            ocr_retry_state: HashMap::new(),
             rename_dialog: None,
         }
     }
@@ -600,6 +608,21 @@ impl App {
                     }
                     self.chat_windows
                         .retain(|id, _| self.documents.iter().any(|d| &d.id == id));
+                    self.ocr_retry_state
+                        .retain(|id, _| self.documents.iter().any(|d| &d.id == id));
+                    if let Some(dialog) = &self.ocr_dialog {
+                        self.ocr_dialog = self
+                            .documents
+                            .iter()
+                            .find(|doc| doc.id == dialog.id)
+                            .cloned()
+                            .or_else(|| {
+                                self.test_result
+                                    .as_ref()
+                                    .filter(|doc| doc.id == dialog.id)
+                                    .cloned()
+                            });
+                    }
                     if self
                         .focused
                         .as_ref()
@@ -667,6 +690,13 @@ impl App {
                         window.error = error;
                     }
                     ctx.request_repaint_of(document_window_id("summary", &id));
+                }
+                Event::OcrRetryFinished { id, error } => {
+                    if let Some(error) = &error {
+                        self.errors.push(error.clone());
+                    }
+                    self.ocr_retry_state
+                        .insert(id, OcrRetryState { busy: false, error });
                 }
                 Event::TestResult(document) => {
                     self.test_busy = false;
@@ -1823,6 +1853,80 @@ impl App {
                     summary_area(ui, tr("Detailed summary"), &metadata.detailed_summary);
                 }
             });
+    }
+
+    fn start_ocr_retry(&mut self, id: &str, correction: bool) {
+        if self.exit_started {
+            return;
+        }
+        let result = self.engine.sender.send(Command::RetryFromDetails {
+            id: id.into(),
+            correction,
+        });
+        self.ocr_retry_state.insert(
+            id.into(),
+            OcrRetryState {
+                busy: result.is_ok(),
+                error: result
+                    .err()
+                    .map(|_| tr("Background worker is no longer available.").to_owned()),
+            },
+        );
+    }
+
+    fn ocr_retry_actions(&mut self, ui: &mut egui::Ui, doc: &Document) {
+        let failed =
+            matches!(doc.status.as_str(), "failed" | "retry_pending") || doc.error.is_some();
+        let correction_failed = doc.correction_state == CorrectionState::Fallback;
+        if !failed && !correction_failed {
+            return;
+        }
+        let pending_operation = self.operations.iter().any(|operation| {
+            operation.document_id == doc.id
+                && !["completed", "undone", "aborted"].contains(&operation.status.as_str())
+        });
+        let state = self.ocr_retry_state.get(&doc.id);
+        let busy = state.is_some_and(|state| state.busy);
+        let active = !matches!(
+            doc.status.as_str(),
+            "failed" | "retry_pending" | "ready_to_file" | "duplicate"
+        );
+        let inbox = in_inbox(doc, &self.config);
+        let enabled = !self.exit_started && !busy && !active && inbox;
+        let disabled_reason = tr(if self.exit_started {
+            "The application is closing."
+        } else if !inbox {
+            "Retry is only available for existing files in the inbox."
+        } else {
+            "Processing or retry is already pending."
+        });
+        let error = state.and_then(|state| state.error.clone());
+        ui.horizontal_wrapped(|ui| {
+            if failed && ui.add_enabled(enabled, egui::Button::new(tr("Retry")))
+                .on_disabled_hover_text(disabled_reason).clicked()
+            {
+                self.start_ocr_retry(&doc.id, false);
+            }
+            if correction_failed && ui.add_enabled(enabled && !pending_operation,
+                egui::Button::new(tr("Retry OCR correction")))
+                .on_hover_text(tr("Repeat AI correction using the saved fresh OCR; derived metadata and suggestions will be regenerated."))
+                .on_disabled_hover_text(if pending_operation {
+                    tr("Retry the interrupted file operation first.")
+                } else { disabled_reason }).clicked()
+            {
+                self.start_ocr_retry(&doc.id, true);
+            }
+            if busy {
+                ui.spinner();
+                ui.label(tr("Retry requested…"));
+            }
+        });
+        if pending_operation {
+            ui.small(tr("Retry first checks this document's interrupted file operation. Only unambiguous journal-backed recovery is automatic; ambiguous files remain untouched."));
+        }
+        if let Some(error) = error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
     }
 
     fn preview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2982,6 +3086,7 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     ui.heading(&doc.original_name);
                     show_processing_notices(ui, &doc);
+                    self.ocr_retry_actions(ui, &doc);
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for page in &doc.pages {
                             ui.heading(format!("{} {}", tr("Page"), page.number));
@@ -3639,6 +3744,7 @@ mod tests {
             windows_stopping: Arc::new(AtomicBool::new(false)),
             startup_windows: StartupWindows::default(),
             ocr_dialog: None,
+            ocr_retry_state: HashMap::new(),
             rename_dialog: None,
             _gui_activation: None,
         }
@@ -4212,6 +4318,121 @@ mod tests {
             .unwrap();
         app.drain(&ctx);
         assert!(app.metadata_windows.is_empty());
+    }
+
+    #[test]
+    fn ocr_details_retry_button_tracks_worker_feedback_and_refreshes_open_details() {
+        set_language("en");
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("failed.pdf");
+        std::fs::write(&source, b"synthetic").unwrap();
+        let mut doc = Document::new(&source, "fixture".into());
+        doc.status = "failed".into();
+        doc.error = Some("Synthetic failure".into());
+        let mut app = test_app(dir.path().to_owned());
+        app.documents.push(doc.clone());
+        app.ocr_dialog = Some(doc.clone());
+        let (sender, commands) = mpsc::channel();
+        app.engine.sender = sender;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, events| {
+            ctx.run(raw_frame(900.0, 600.0, events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.ocr_retry_actions(ui, &doc));
+            })
+        };
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        let retry = text_position(&output, "Retry");
+        frame(&mut app, pointer_click(retry, egui::PointerButton::Primary));
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::RetryFromDetails {
+                correction: false,
+                ..
+            }
+        ));
+        assert!(app.ocr_retry_state[&doc.id].busy);
+        frame(&mut app, pointer_click(retry, egui::PointerButton::Primary));
+        assert!(
+            commands.try_recv().is_err(),
+            "Do not submit duplicate retries"
+        );
+        let (events, receiver) = mpsc::channel();
+        app.engine.receiver = receiver;
+        events
+            .send(Event::OcrRetryFinished {
+                id: doc.id.clone(),
+                error: Some("Journal needs review".into()),
+            })
+            .unwrap();
+        app.drain(&ctx);
+        assert!(!app.ocr_retry_state[&doc.id].busy);
+        assert!(
+            rendered_text(frame(&mut app, vec![]))
+                .iter()
+                .any(|text| text == "Journal needs review")
+        );
+        let mut updated = doc.clone();
+        updated.status = "queued".into();
+        updated.error = None;
+        events
+            .send(Event::Snapshot {
+                documents: vec![updated],
+                operations: vec![],
+                directories: 0,
+                paused: false,
+            })
+            .unwrap();
+        app.drain(&ctx);
+        assert_eq!(app.ocr_dialog.as_ref().unwrap().status, "queued");
+        assert!(app.ocr_dialog.as_ref().unwrap().error.is_none());
+    }
+
+    #[test]
+    fn fresh_ocr_fallback_offers_correction_retry_but_archived_or_missing_files_cannot_retry() {
+        set_language("en");
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("fallback.pdf");
+        std::fs::write(&source, b"synthetic").unwrap();
+        let mut doc = Document::new(&source, "fixture".into());
+        doc.status = "ready_to_file".into();
+        doc.correction_state = CorrectionState::Fallback;
+        let mut app = test_app(dir.path().to_owned());
+        let (sender, commands) = mpsc::channel();
+        app.engine.sender = sender;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, events| {
+            ctx.run(raw_frame(900.0, 600.0, events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.ocr_retry_actions(ui, &doc));
+            })
+        };
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        frame(
+            &mut app,
+            pointer_click(
+                text_position(&output, "Retry OCR correction"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::RetryFromDetails {
+                correction: true,
+                ..
+            }
+        ));
+        app.ocr_retry_state.clear();
+        std::fs::remove_file(&source).unwrap();
+        let output = frame(&mut app, vec![]);
+        frame(
+            &mut app,
+            pointer_click(
+                text_position(&output, "Retry OCR correction"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]

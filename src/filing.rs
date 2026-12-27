@@ -352,8 +352,24 @@ pub fn recover(store: &Store) -> Result<()> {
 }
 
 pub fn recover_with_warnings(store: &Store) -> Result<Vec<String>> {
+    recover_operations(store, store.operations()?)
+}
+
+/// Explicit per-document retry must not recover or clean up other documents.
+pub fn recover_document(store: &Store, document_id: &str) -> Result<Vec<String>> {
+    let operations = store.operations()?.into_iter().filter(|operation| {
+        operation.document_id == document_id
+            && !["completed", "undone", "aborted"].contains(&operation.status.as_str())
+    });
+    recover_operations(store, operations)
+}
+
+fn recover_operations(
+    store: &Store,
+    operations: impl IntoIterator<Item = Operation>,
+) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
-    for mut operation in store.operations()? {
+    for mut operation in operations {
         if operation.kind == "mkdir" {
             continue;
         }

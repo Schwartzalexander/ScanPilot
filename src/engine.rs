@@ -29,6 +29,10 @@ pub enum Command {
     Pause(bool),
     Refresh,
     Retry(String),
+    RetryFromDetails {
+        id: String,
+        correction: bool,
+    },
     Reanalyze(String),
     UseFreshOcr(String),
     Rename {
@@ -93,6 +97,10 @@ pub enum Event {
     Error(String),
     Models(Vec<String>),
     SummaryUpdated {
+        id: String,
+        error: Option<String>,
+    },
+    OcrRetryFinished {
         id: String,
         error: Option<String>,
     },
@@ -740,6 +748,28 @@ impl Worker {
         Ok(())
     }
 
+    fn retry_from_details(&mut self, id: &str, correction: bool) -> Result<()> {
+        let doc = self.find(id)?;
+        self.ensure_inbox_document(&doc)?;
+        if correction {
+            return self.command(Command::Reanalyze(id.into()));
+        }
+        let warnings = filing::recover_document(&self.store, id)?;
+        ensure!(
+            warnings.is_empty(),
+            "The interrupted file operation cannot be recovered safely. No ambiguous files were overwritten. Review the operation history before retrying: {}",
+            warnings.join("\n")
+        );
+        let recovered = self.find(id)?;
+        if recovered.status == "filed" {
+            self.status(
+                "The interrupted move was recovered successfully; the document is already filed.",
+            );
+            return Ok(());
+        }
+        self.command(Command::Retry(id.into()))
+    }
+
     fn delete_inbox(
         &self,
         id: &str,
@@ -1259,6 +1289,13 @@ impl Worker {
                 });
             }
             Command::AskQuestion { id, question } => self.ask_question(&id, &question)?,
+            Command::RetryFromDetails { id, correction } => {
+                let result = self.retry_from_details(&id, correction);
+                let _ = self.events.send(Event::OcrRetryFinished {
+                    id,
+                    error: result.err().map(|error| format!("{error:#}")),
+                });
+            }
             Command::Retry(id) => {
                 let mut doc = self.find(&id)?;
                 self.ensure_inbox_document(&doc)?;
@@ -1859,6 +1896,130 @@ mod tests {
             signature.2 = Instant::now() - Duration::from_secs(2);
         }
         worker.reconcile()
+    }
+
+    #[test]
+    fn ocr_details_retry_recovers_only_its_document_and_reuses_saved_ocr() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        let source = worker.config.inbox.path.join("retry.pdf");
+        fs::write(&source, pdf_bytes('R'))?;
+        discover(&mut worker)?;
+        let mut doc = worker.store.documents()?.remove(0);
+        doc.status = "failed".into();
+        doc.error = Some("Interrupted operation".into());
+        doc.pages = vec![page()];
+        doc.metadata = Some(Metadata {
+            summary: "Retained summary".into(),
+            ..Default::default()
+        });
+        doc.attempts = 4;
+        doc.retry_after = i64::MAX;
+        worker.store.save(&doc)?;
+        let operation = Operation {
+            id: uuid::Uuid::new_v4().to_string(),
+            document_id: doc.id.clone(),
+            kind: "move".into(),
+            source: doc.path.clone(),
+            destination: worker.config.archive.roots[0]
+                .join("retry.pdf")
+                .to_string_lossy()
+                .into(),
+            hash: doc.current_hash.clone(),
+            status: "prepared".into(),
+            timestamp: "fixture".into(),
+        };
+        let temporary = Path::new(&operation.destination)
+            .with_file_name(format!(".scanpilot-{}.tmp", operation.id));
+        fs::copy(&source, &temporary)?;
+        worker.store.save_operation(&operation)?;
+        let mut other = operation.clone();
+        other.id = uuid::Uuid::new_v4().to_string();
+        other.document_id = "another-document".into();
+        worker.store.save_operation(&other)?;
+        let (events, receiver) = mpsc::channel();
+        worker.events = events;
+        worker.command(Command::RetryFromDetails {
+            id: doc.id.clone(),
+            correction: false,
+        })?;
+        assert!(matches!(
+            receiver.try_recv()?,
+            Event::OcrRetryFinished { error: None, .. }
+        ));
+        let retried = worker.find(&doc.id)?;
+        assert_eq!(retried.status, "queued");
+        assert!(retried.error.is_none());
+        assert_eq!(retried.attempts, 0);
+        assert_eq!(retried.retry_after, 0);
+        assert_eq!(retried.pages[0].lines[0].text, doc.pages[0].lines[0].text);
+        assert_eq!(retried.metadata.unwrap().summary, "Retained summary");
+        let operations = worker.store.operations()?;
+        assert_eq!(
+            operations
+                .iter()
+                .find(|op| op.id == operation.id)
+                .unwrap()
+                .status,
+            "aborted"
+        );
+        assert_eq!(
+            operations
+                .iter()
+                .find(|op| op.id == other.id)
+                .unwrap()
+                .status,
+            "prepared"
+        );
+        assert!(source.exists());
+        assert!(!temporary.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn ocr_retry_preserves_ambiguous_files_and_never_reprocesses_a_recovered_archive_move()
+    -> Result<()> {
+        for finalized in [false, true] {
+            let (_temporary, mut worker) = worker()?;
+            let source = worker.config.inbox.path.join("retry.pdf");
+            fs::write(&source, pdf_bytes('R'))?;
+            discover(&mut worker)?;
+            let mut doc = worker.store.documents()?.remove(0);
+            doc.status = "failed".into();
+            doc.error = Some("Interrupted operation".into());
+            worker.store.save(&doc)?;
+            let destination = worker.config.archive.roots[0].join("retry.pdf");
+            fs::copy(&source, &destination)?;
+            let operation = Operation {
+                id: uuid::Uuid::new_v4().to_string(),
+                document_id: doc.id.clone(),
+                kind: "move".into(),
+                source: doc.path.clone(),
+                destination: destination.to_string_lossy().into(),
+                hash: doc.current_hash.clone(),
+                status: if finalized { "finalized" } else { "copied" }.into(),
+                timestamp: "fixture".into(),
+            };
+            worker.store.save_operation(&operation)?;
+            let result = worker.retry_from_details(&doc.id, false);
+            if finalized {
+                result?;
+                assert_eq!(worker.find(&doc.id)?.status, "filed");
+                assert!(!source.exists());
+                assert_eq!(worker.store.operations()?[0].status, "completed");
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("cannot be recovered safely")
+                );
+                assert!(source.exists());
+                assert_eq!(worker.find(&doc.id)?.status, "failed");
+                assert_eq!(worker.store.operations()?[0].status, "copied");
+            }
+            assert_eq!(fs::read(&destination)?, pdf_bytes('R'));
+        }
+        Ok(())
     }
 
     #[test]

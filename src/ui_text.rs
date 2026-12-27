@@ -142,6 +142,38 @@ pub fn tr(text: &str) -> &str {
         ),
         "Retry" => ("Erneut versuchen", "Retry"),
         "Retry OCR correction" => ("OCR-Korrektur wiederholen", "Retry OCR correction"),
+        "Retry requested…" => ("Wiederholung angefordert…", "Retry requested…"),
+        "The application is closing." => {
+            ("Die Anwendung wird beendet.", "The application is closing.")
+        }
+        "Background worker is no longer available." => (
+            "Der Hintergrundprozess ist nicht mehr verfügbar.",
+            "Background worker is no longer available.",
+        ),
+        "Processing or retry is already pending." => (
+            "Die Verarbeitung oder Wiederholung läuft bereits bzw. ist vorgemerkt.",
+            "Processing or retry is already pending.",
+        ),
+        "Retry is only available for existing files in the inbox." => (
+            "Eine Wiederholung ist nur für vorhandene Dateien im Posteingang möglich.",
+            "Retry is only available for existing files in the inbox.",
+        ),
+        "Retry the interrupted file operation first." => (
+            "Wiederhole zuerst den unterbrochenen Dateivorgang über „Erneut versuchen“.",
+            "Retry the interrupted file operation first.",
+        ),
+        "Repeat AI correction using the saved fresh OCR; derived metadata and suggestions will be regenerated." => {
+            (
+                "KI-Korrektur mit der gespeicherten frischen OCR wiederholen; Metadaten und Vorschläge werden anschließend neu erzeugt.",
+                "Repeat AI correction using the saved fresh OCR; derived metadata and suggestions will be regenerated.",
+            )
+        }
+        "Retry first checks this document's interrupted file operation. Only unambiguous journal-backed recovery is automatic; ambiguous files remain untouched." => {
+            (
+                "„Erneut versuchen“ prüft zuerst den unterbrochenen Dateivorgang dieses Dokuments. Nur eindeutige, durch das Journal belegte Vorgänge werden automatisch wiederhergestellt; uneindeutige Dateien bleiben unverändert.",
+                "Retry first checks this document's interrupted file operation. Only unambiguous journal-backed recovery is automatic; ambiguous files remain untouched.",
+            )
+        }
         "Continue with fresh OCR" => ("Mit frischer OCR fortfahren", "Continue with fresh OCR"),
         "Duplicate matches" => ("Gefundene Duplikate", "Duplicate matches"),
         "Move duplicate to Recycle Bin…" => (
