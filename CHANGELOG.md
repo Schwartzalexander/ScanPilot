@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3 — Project release discipline
+
+- Persist project-specific versioning, verification, commit and push rules in AGENTS.md.
+
 ## Unreleased — Table review and task-specific models
 
 - Replace inbox details with a review table, immediate filename selection and explicit move buttons.
