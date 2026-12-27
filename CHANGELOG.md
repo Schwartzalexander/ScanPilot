@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — Table review and task-specific models
+
+- Replace inbox details with a review table, immediate filename selection and explicit move buttons.
+- Move OCR detail and document actions into dialogs and context menus; group copyable values by type.
+- Discover installed models automatically through Ollama and local manifests; select models separately for summaries and questions.
+- Store short and detailed summaries, with independent copy buttons and on-demand backfill of older profiles.
+- Add German/English interface selection, explained non-duplicated settings and a combined title/menu bar.
+- Render sharper PDF previews with a selectable OCR overlay; show clean relative archive paths.
+
 ## 0.2.2 — Restore hidden windows reliably
 
 - Restore the process-owned native main window before handling tray or notification activation.

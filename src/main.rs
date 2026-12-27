@@ -106,7 +106,7 @@ fn run_session(args: Vec<String>, app_dir: PathBuf, config: Config) -> Result<()
             },
         )?;
         let corrected = correction.pages;
-        let mut metadata = llm.analyze(&corrected)?;
+        let mut metadata = scanpilot::llm::LlmBackend::analyze(&llm, &corrected)?;
         if metadata.document_date.is_none() {
             metadata.document_date = scanpilot::naming::explicit_document_date(&corrected);
         }

@@ -155,7 +155,7 @@ fn watcher_arrival_mocked_ollama_external_rename_and_restart_preserve_identity()
     config.advanced.reconcile_seconds = 3;
     let server = std::thread::spawn(move || -> Result<usize> {
         let deadline = Instant::now() + Duration::from_secs(15);
-        for request_number in 0..2 {
+        for request_number in 0..3 {
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
@@ -202,6 +202,14 @@ fn watcher_arrival_mocked_ollama_external_rename_and_restart_preserve_identity()
                     "description":"Synthetic invoice", "alternative_descriptions":[],
                     "classification_terms":["Archive"], "summary":"Synthetic fixture"
                 })
+            } else if request_number == 1 {
+                assert!(
+                    input["excerpt"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Synthetic invoice")
+                );
+                json!({"summary":"Detailed synthetic fixture", "short_summary":"Synthetic fixture"})
             } else {
                 let directory_id = input["candidates"][0]["id"].as_str().unwrap();
                 json!({"destinations":[{"directory_id":directory_id,"reason":"Synthetic archive","new_components":[]}]})
@@ -215,7 +223,7 @@ fn watcher_arrival_mocked_ollama_external_rename_and_restart_preserve_identity()
                 response
             )?;
         }
-        Ok(2)
+        Ok(3)
     });
 
     let handle = engine::spawn(app.clone(), config.clone())?;
@@ -247,7 +255,7 @@ fn watcher_arrival_mocked_ollama_external_rename_and_restart_preserve_identity()
     })?;
     assert_eq!(documents[0].id, document.id);
     assert!(!path.exists());
-    assert_eq!(server.join().expect("Mock server panicked")?, 2);
+    assert_eq!(server.join().expect("Mock server panicked")?, 3);
 
     let external_name = config.inbox.path.join("External user rename.pdf");
     fs::rename(&documents[0].path, &external_name)?;

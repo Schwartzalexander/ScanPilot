@@ -38,7 +38,8 @@ document = {
         "recipient": "Synthetic recipient", "document_type": "invoice",
         "subject": "Native window smoke", "reference": "SYNTHETIC-42",
         "description": "Synthetic saved document without a PDF",
-        "summary": "Gespeicherte Zusammenfassung ohne PDF.\nSynthetische Rechnung: 42 EUR.",
+         "summary": "Gespeicherte Zusammenfassung ohne PDF.\nSynthetische Rechnung: 42 EUR.",
+         "detailed_summary": "Ausführliche gespeicherte Zusammenfassung ohne PDF. Die synthetische Rechnung enthält einen Betrag von 42 EUR.",
         "alternative_descriptions": [], "classification_terms": []},
     "values": [{"kind": "address", "label": "Empfaengeradresse",
         "value": "Synthetic recipient\nFixture Street 1\n12345 Example", "page": 1}],
@@ -116,7 +117,7 @@ $null = $process.Handle
 try {
     # Debug builds have the console subsystem, so WaitForInputIdle can reject
     # them even though eframe creates native windows. Enumerate with a deadline.
-    $summaryTitle = 'Zusammenfassung ' + [char]0x2013 + ' Smoke archived.pdf'
+    $summaryTitle = 'Zusammenfassungen ' + [char]0x2013 + ' Smoke archived.pdf'
     $chatTitle = 'Fragen stellen ' + [char]0x2013 + ' Smoke archived.pdf'
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     do {

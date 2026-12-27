@@ -649,6 +649,10 @@ scan.save(sys.argv[1])
         let preview = directory.path().join("preview.png");
         backend.preview(&source, 1, 1.0, &preview).unwrap();
         assert!(fs::read(&preview).unwrap().starts_with(b"\x89PNG"));
+        let normal = image::image_dimensions(&preview).unwrap();
+        backend.preview(&source, 1, 3.0, &preview).unwrap();
+        let sharp = image::image_dimensions(&preview).unwrap();
+        assert_eq!(sharp, (normal.0 * 3, normal.1 * 3));
         let mut config = Config::default();
         config.ocr.replace_pdf_text_layer = true;
         let pages = vec![OcrPage {

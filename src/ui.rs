@@ -1,4 +1,5 @@
 //! Native, event-driven review interface. Filesystem mutations are owned by the engine.
+use crate::ui_text::{self, set_language, setting_description, tr};
 use crate::{
     config::Config,
     engine::{Command, EngineHandle, Event},
@@ -32,6 +33,7 @@ pub fn run(app_dir: PathBuf, config: Config, engine: EngineHandle) -> Result<()>
         persistence_path: Some(app_dir.join("window.ron")),
         viewport: egui::ViewportBuilder::default()
             .with_title("ScanPilot")
+            .with_decorations(false)
             .with_icon(icon)
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([760.0, 520.0]),
@@ -81,6 +83,9 @@ struct SummaryWindow {
     open: bool,
     title: String,
     text: String,
+    detailed: String,
+    busy: bool,
+    error: Option<String>,
 }
 
 #[derive(Default)]
@@ -131,12 +136,11 @@ fn stored_summary(doc: &Document) -> String {
         .as_ref()
         .map(|metadata| metadata.summary.as_str())
         .filter(|text| !text.trim().is_empty())
-        .unwrap_or("Keine gespeicherte Zusammenfassung vorhanden.")
+        .unwrap_or(tr("Keine gespeicherte Zusammenfassung vorhanden."))
         .to_owned()
 }
 
 const PROCESSING_WARNING_COLOR: egui::Color32 = egui::Color32::from_rgb(230, 170, 45);
-const FRESH_OCR_TOOLTIP: &str = "Fresh OCR was used instead of LLM correction for the listed pages. Review the scan before filing. The original PDF text layer was not replaced.";
 
 #[derive(Debug, PartialEq, Eq)]
 struct ProcessingNotice {
@@ -197,7 +201,7 @@ fn processing_notices(doc: &Document) -> Vec<ProcessingNotice> {
 
 fn show_processing_notices(ui: &mut egui::Ui, doc: &Document) {
     for notice in processing_notices(doc) {
-        ui.colored_label(notice.color(), &notice.text);
+        ui.colored_label(notice.color(), ui_text::status_text(&notice.text));
     }
 }
 
@@ -217,10 +221,10 @@ fn value_copy_entry(value: &DocumentValue) -> (String, &str) {
     };
     let page = value
         .page
-        .map(|page| format!(" · Seite {page}"))
+        .map(|page| format!(" · {} {page}", tr("Page")))
         .unwrap_or_default();
     (
-        format!("{label}{page}\n{}", value.value),
+        format!("{}{page}\n{}", tr(label), value.value),
         value.value.as_str(),
     )
 }
@@ -302,7 +306,6 @@ struct App {
     prompt_index: usize,
     prompt_text: String,
     prompt_loaded: bool,
-    inbox_width: f32,
     details_width: f32,
     screenshot_output: Option<PathBuf>,
     screenshot_frames: usize,
@@ -311,7 +314,9 @@ struct App {
     chat_windows: HashMap<String, Arc<Mutex<ChatWindow>>>,
     windows_stopping: Arc<AtomicBool>,
     startup_windows: StartupWindows,
-    _gui_activation: crate::platform::GuiActivationGuard,
+    ocr_dialog: Option<Document>,
+    rename_dialog: Option<(String, String)>,
+    _gui_activation: Option<crate::platform::GuiActivationGuard>,
 }
 
 impl App {
@@ -323,6 +328,7 @@ impl App {
         screenshot_output: Option<PathBuf>,
         startup_windows: StartupWindows,
     ) -> Self {
+        set_language(&config.general.language);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         cc.egui_ctx.set_embed_viewports(false);
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -339,7 +345,10 @@ impl App {
         let (tx, tray_events) = mpsc::channel();
         let mut errors = Vec::new();
         let tray = match TrayHandle::new(tx) {
-            Ok(tray) => Some(tray),
+            Ok(tray) => {
+                tray.set_language(&config.general.language, false);
+                Some(tray)
+            }
             Err(error) => {
                 errors.push(format!(
                     "Tray unavailable: {error}. Closing will exit instead of hiding."
@@ -397,14 +406,13 @@ impl App {
             exit_requested: false,
             exit_started: false,
             first_frame: true,
-            _gui_activation: gui_activation,
+            _gui_activation: Some(gui_activation),
             activation_requested: crate::platform::activation_from_args().is_some()
                 || screenshot_output.is_some()
                 || startup_windows.requested(),
             prompt_index: 0,
             prompt_text: String::new(),
             prompt_loaded: false,
-            inbox_width: width("inbox_width", 320.0),
             details_width: width("details_width", 440.0),
             screenshot_output,
             screenshot_frames: 0,
@@ -413,6 +421,8 @@ impl App {
             chat_windows: HashMap::new(),
             windows_stopping: Arc::new(AtomicBool::new(false)),
             startup_windows,
+            ocr_dialog: None,
+            rename_dialog: None,
         }
     }
 
@@ -455,11 +465,11 @@ impl App {
         {
             self.model_discovery = None;
             match result {
-                Ok(models) => {
-                    self.status = format!(
-                        "Draft Ollama connection OK: {} installed model(s)",
-                        models.len()
-                    );
+                Ok(mut models) => {
+                    models.extend(local_model_names(&self.draft.ollama.model_directory));
+                    models.sort();
+                    models.dedup();
+                    self.status = format!("{} installed model(s)", models.len());
                     self.models = models;
                 }
                 Err(error) => self
@@ -476,6 +486,23 @@ impl App {
                     paused,
                 } => {
                     self.documents = documents;
+                    self.selected.retain(|id| {
+                        self.documents
+                            .iter()
+                            .any(|d| &d.id == id && d.status != "filed")
+                    });
+                    for doc in &self.documents {
+                        if let Some(choice) = self.choices.get_mut(&doc.id) {
+                            choice.name = Path::new(&doc.path)
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into();
+                            if choice.destination.is_none() {
+                                choice.destination = doc.destinations.first().cloned();
+                            }
+                        }
+                    }
                     self.operations = operations;
                     self.directories = directories;
                     self.paused = paused;
@@ -515,6 +542,14 @@ impl App {
                         format!("Ollama connection OK: {} installed model(s)", models.len());
                     self.models = models;
                 }
+                Event::SummaryUpdated { id, error } => {
+                    if let Some(window) = self.summary_windows.get(&id) {
+                        let mut window = window.lock().unwrap_or_else(|e| e.into_inner());
+                        window.busy = false;
+                        window.error = error;
+                    }
+                    ctx.request_repaint_of(document_window_id("summary", &id));
+                }
                 Event::TestResult(document) => {
                     self.test_busy = false;
                     self.test_result = Some(document);
@@ -536,12 +571,15 @@ impl App {
                         ctx.request_repaint_of(document_window_id("chat", &id));
                     }
                 }
-                Event::PreviewReady { path, page, image } => {
-                    if self
-                        .preview_key
-                        .as_ref()
-                        .is_some_and(|key| key.0 == path && key.1 == page)
-                    {
+                Event::PreviewReady {
+                    path,
+                    page,
+                    zoom,
+                    image,
+                } => {
+                    if self.preview_key.as_ref().is_some_and(|key| {
+                        key.0 == path && key.1 == page && key.2 == (zoom * 10.0).round() as u32
+                    }) {
                         self.preview_pending = false;
                         match image::open(&image) {
                             Ok(image) => {
@@ -654,6 +692,24 @@ impl App {
         self.draft = self.config.clone();
         self.raw_config = toml::to_string_pretty(&self.draft).unwrap_or_default();
         self.settings = true;
+        self.discover_models();
+    }
+
+    fn discover_models(&mut self) {
+        if self.model_discovery.is_some() {
+            return;
+        }
+        let mut config = self.draft.clone();
+        config.ollama.timeout_seconds = config.ollama.timeout_seconds.min(10);
+        config.ollama.retries = 0;
+        self.models = local_model_names(&config.ollama.model_directory);
+        let app_dir = self.app_dir.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.model_discovery = Some(receiver);
+        std::thread::spawn(move || {
+            let result = discover_installed_models(&config, &app_dir);
+            let _ = sender.send(result.map_err(|error| format!("{error:#}")));
+        });
     }
 
     fn current_document(&self) -> Option<Document> {
@@ -667,17 +723,23 @@ impl App {
         }
     }
 
+    fn display_path(&self, path: &str) -> String {
+        let mut roots = self.config.archive.roots.clone();
+        if !self.config.inbox.path.as_os_str().is_empty() {
+            roots.push(self.config.inbox.path.clone());
+        }
+        relative_path(path, &roots)
+    }
+
     fn choice(&mut self, doc: &Document) -> &mut Choice {
         self.choices
             .entry(doc.id.clone())
             .or_insert_with(|| Choice {
-                name: doc.names.first().cloned().unwrap_or_else(|| {
-                    Path::new(&doc.path)
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into()
-                }),
+                name: Path::new(&doc.path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into(),
                 destination: doc.destinations.first().cloned(),
                 approve_new: false,
             })
@@ -686,28 +748,54 @@ impl App {
     fn toolbar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.heading("ScanPilot");
-                ui.separator();
-                ui.selectable_value(&mut self.view, View::Inbox, "Inbox");
-                ui.selectable_value(&mut self.view, View::History, "History");
-                ui.selectable_value(&mut self.view, View::Test, "Test mode");
-                if ui.button("Settings").clicked() {
-                    self.begin_settings();
-                }
+                ui.strong("ScanPilot");
+                ui.menu_button(tr("File"), |ui| {
+                    if ui.button(tr("Settings")).clicked() {
+                        self.begin_settings();
+                        ui.close();
+                    }
+                    if ui.button(tr("Open inbox folder")).clicked() {
+                        Self::open(&self.config.inbox.path);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(tr("Exit")).clicked() {
+                        self.request_exit();
+                        ui.close();
+                    }
+                });
+                ui.selectable_value(&mut self.view, View::Inbox, tr("Inbox"));
+                ui.selectable_value(&mut self.view, View::History, tr("History"));
+                ui.selectable_value(&mut self.view, View::Test, tr("Test mode"));
                 if ui
-                    .button(if self.paused { "Resume" } else { "Pause" })
+                    .button(tr(if self.paused { "Resume" } else { "Pause" }))
                     .clicked()
                 {
                     self.send(Command::Pause(!self.paused));
                 }
-                if ui.button("Refresh index").clicked() {
+                if ui.button(tr("Refresh index")).clicked() {
                     self.send(Command::Refresh);
                 }
-                if ui.button("Open inbox folder").clicked() {
-                    Self::open(&self.config.inbox.path);
+                let drag = ui.allocate_response(
+                    egui::vec2((ui.available_width() - 108.0).max(12.0), 24.0),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
-                if ui.button("Exit").clicked() {
-                    self.request_exit();
+                if drag.double_clicked() {
+                    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                if ui.button("—").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                if ui.button("□").clicked() {
+                    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                if ui.button("×").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
         });
@@ -718,28 +806,34 @@ impl App {
                     .iter()
                     .filter(|d| d.status == "ready_to_file")
                     .count();
-                ui.label(if !self.config.general.setup_complete {
+                ui.label(tr(if !self.config.general.setup_complete {
                     "Setup required — monitoring disabled"
                 } else if self.paused {
                     "Monitoring paused"
                 } else {
                     "Monitoring active"
-                });
+                }));
                 ui.separator();
                 ui.label(format!(
-                    "{} documents · {ready} ready · {} directories",
+                    "{} {} · {ready} {} · {} {}",
                     self.documents.len(),
-                    self.directories
+                    tr("documents"),
+                    tr("ready"),
+                    self.directories,
+                    tr("directories")
                 ));
                 ui.separator();
-                ui.label(&self.status);
+                ui.label(ui_text::status_text(&self.status));
             });
             if let Some(error) = self.errors.last().cloned() {
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(egui::Color32::LIGHT_RED, error);
-                    if ui.small_button("Dismiss").clicked() {
+                    ui.colored_label(egui::Color32::LIGHT_RED, tr("Operation failed"));
+                    if ui.small_button(tr("Dismiss")).clicked() {
                         self.errors.pop();
                     }
+                });
+                ui.collapsing(tr("Technical details (original)"), |ui| {
+                    readonly_text(ui, &error);
                 });
             }
         });
@@ -754,12 +848,47 @@ impl App {
                     open: true,
                     title: document_window_title(doc),
                     text: stored_summary(doc),
+                    detailed: doc
+                        .metadata
+                        .as_ref()
+                        .map(|m| m.detailed_summary.clone())
+                        .unwrap_or_default(),
+                    busy: false,
+                    error: None,
                 }))
             });
         let mut window = window.lock().unwrap_or_else(|error| error.into_inner());
         window.open = true;
         window.title = document_window_title(doc);
         window.text = stored_summary(doc);
+        window.detailed = doc
+            .metadata
+            .as_ref()
+            .map(|m| m.detailed_summary.clone())
+            .unwrap_or_default();
+        let missing = window.detailed.is_empty() && !doc.pages.is_empty() && !window.busy;
+        if missing {
+            window.busy = true;
+            window.error = None;
+        }
+        drop(window);
+        if missing {
+            let result = if self.exit_started {
+                Err("Application is closing")
+            } else {
+                self.engine
+                    .sender
+                    .send(Command::GenerateSummary(doc.id.clone()))
+                    .map_err(|_| "Background worker is no longer available.")
+            };
+            if let Err(error) = result
+                && let Some(window) = self.summary_windows.get(&doc.id)
+            {
+                let mut window = window.lock().unwrap_or_else(|e| e.into_inner());
+                window.busy = false;
+                window.error = Some(error.into());
+            }
+        }
         ctx.send_viewport_cmd_to(
             document_window_id("summary", &doc.id),
             egui::ViewportCommand::Focus,
@@ -794,54 +923,156 @@ impl App {
     }
 
     fn document_menu(&mut self, ui: &mut egui::Ui, doc: &Document) {
-        if ui.button("Zusammenfassung anzeigen").clicked() {
+        if ui.button(tr("Zusammenfassung anzeigen")).clicked() {
             self.open_summary(ui.ctx(), doc);
             ui.close();
         }
         if ui
-            .add_enabled(!self.exit_started, egui::Button::new("Fragen stellen"))
+            .add_enabled(!self.exit_started, egui::Button::new(tr("Fragen stellen")))
             .clicked()
         {
             self.open_chat(ui.ctx(), doc);
             ui.close();
         }
-        ui.menu_button("Werte kopieren", |ui| {
+        ui.menu_button(tr("Werte kopieren"), |ui| {
             ui.set_max_width(460.0);
             if doc.values.is_empty() {
                 ui.add_enabled(
                     false,
-                    egui::Label::new("Keine gespeicherten Werte vorhanden"),
+                    egui::Label::new(tr("Keine gespeicherten Werte vorhanden")),
                 );
             } else {
                 if doc.values.len() >= 1000 {
-                    ui.small("Ressourcengrenze: maximal 1000 gespeicherte Werte je Dokument.");
+                    ui.small(tr(
+                        "Ressourcengrenze: maximal 1000 gespeicherte Werte je Dokument.",
+                    ));
                 }
-                egui::ScrollArea::vertical()
-                    .max_height(400.0)
-                    .show(ui, |ui| {
-                        for (index, value) in doc.values.iter().enumerate() {
-                            ui.push_id(index, |ui| {
-                                let (label, text) = value_copy_entry(value);
-                                if ui.add(egui::Button::new(label).wrap()).clicked() {
-                                    ui.ctx().copy_text(text.to_owned());
-                                    ui.close();
+                for (kind, title) in [
+                    ("url", "URLs"),
+                    ("email", "Email"),
+                    ("phone", "Phone numbers"),
+                    ("address", "Addresses"),
+                    ("code", "Codes"),
+                ] {
+                    ui.menu_button(tr(title), |ui| {
+                        let values: Vec<_> = doc.values.iter().filter(|v| v.kind == kind).collect();
+                        if values.is_empty() {
+                            ui.add_enabled(false, egui::Label::new(tr("No saved values")));
+                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(400.0)
+                            .show(ui, |ui| {
+                                for (index, value) in values.iter().enumerate() {
+                                    ui.push_id(index, |ui| {
+                                        let (label, text) = value_copy_entry(value);
+                                        if ui.add(egui::Button::new(label).wrap()).clicked() {
+                                            ui.ctx().copy_text(text.to_owned());
+                                            ui.close();
+                                        }
+                                    });
                                 }
                             });
-                        }
                     });
+                }
             }
         });
         ui.separator();
-        ui.add(egui::Label::new("Gespeicherte OCR und Zusammenfassung – auch ohne PDF verfügbar. Bei langen Dokumenten können relevante Auszüge verwendet werden, nicht der gesamte Text.").wrap());
+        if ui.button(tr("Open PDF")).clicked() {
+            Self::open(&doc.path);
+            ui.close();
+        }
+        if ui.button(tr("Open containing folder")).clicked() {
+            if let Some(parent) = Path::new(&doc.path).parent() {
+                Self::open(parent);
+            }
+            ui.close();
+        }
+        if ui.button(tr("Choose custom path…")).clicked() {
+            let mut dialog = rfd::FileDialog::new();
+            if let Some(root) = self.config.archive.roots.first() {
+                dialog = dialog.set_directory(root);
+            }
+            if let Some(path) = dialog.pick_folder() {
+                self.choice(doc).destination = Some(Destination {
+                    directory_id: String::new(),
+                    path: path.to_string_lossy().into(),
+                    reason: "Manual selection".into(),
+                    new_components: vec![],
+                });
+            }
+            ui.close();
+        }
+        if ui.button(tr("Custom filename…")).clicked() {
+            self.rename_dialog = Some((doc.id.clone(), self.choice(doc).name.clone()));
+            ui.close();
+        }
+        if let Some(destination) = self.choice(doc).destination.clone()
+            && ui.button(tr("Open destination")).clicked()
+        {
+            Self::open(&destination.path);
+            ui.close();
+        }
+        if ui.button(tr("Show OCR details")).clicked() {
+            self.ocr_dialog = Some(doc.clone());
+            ui.close();
+        }
+        ui.menu_button(tr("Structured metadata"), |ui| {
+            readonly_text(
+                ui,
+                &serde_json::to_string_pretty(&doc.metadata).unwrap_or_default(),
+            );
+        });
+        if ui.button(tr("Retry")).clicked() {
+            self.send(Command::Retry(doc.id.clone()));
+            ui.close();
+        }
+        if ui.button(tr("Retry OCR correction")).clicked() {
+            self.send(Command::Reanalyze(doc.id.clone()));
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                can_use_fresh_ocr(doc),
+                egui::Button::new(tr("Continue with fresh OCR")),
+            )
+            .clicked()
+        {
+            self.send(Command::UseFreshOcr(doc.id.clone()));
+            ui.close();
+        }
+        if !doc.duplicate_paths.is_empty() {
+            ui.menu_button(tr("Duplicate matches"), |ui| {
+                for path in &doc.duplicate_paths {
+                    ui.menu_button(relative_path(path, &self.config.archive.roots), |ui| {
+                        if ui.button(tr("Open match")).clicked() {
+                            Self::open(path);
+                            ui.close();
+                        }
+                        if ui.button(tr("Compare externally")).clicked() {
+                            Self::open(&doc.path);
+                            Self::open(path);
+                            ui.close();
+                        }
+                    });
+                }
+                if doc.status == "duplicate"
+                    && ui.button(tr("Move duplicate to Recycle Bin…")).clicked()
+                {
+                    self.recycle_target = Some(doc.clone());
+                    self.recycle_acknowledged = false;
+                    ui.close();
+                }
+            });
+        }
     }
 
     fn document_actions(&mut self, ui: &mut egui::Ui, doc: &Document) {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Zusammenfassung anzeigen").clicked() {
+            if ui.button(tr("Zusammenfassung anzeigen")).clicked() {
                 self.open_summary(ui.ctx(), doc);
             }
             if ui
-                .add_enabled(!self.exit_started, egui::Button::new("Fragen stellen"))
+                .add_enabled(!self.exit_started, egui::Button::new(tr("Fragen stellen")))
                 .clicked()
             {
                 self.open_chat(ui.ctx(), doc);
@@ -850,18 +1081,31 @@ impl App {
     }
 
     fn document_windows(&self, ctx: &egui::Context) {
+        let language = self.config.general.language.clone();
         for (id, shared) in &self.summary_windows {
+            if let Some(doc) = self.documents.iter().find(|doc| &doc.id == id) {
+                let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                state.detailed = doc
+                    .metadata
+                    .as_ref()
+                    .map(|m| m.detailed_summary.clone())
+                    .unwrap_or_default();
+            }
             let state = shared.lock().unwrap_or_else(|error| error.into_inner());
             if !state.open {
                 continue;
             }
-            let title = format!("Zusammenfassung – {}", state.title);
+            let title = format!("{} – {}", tr("Zusammenfassungen"), state.title);
             drop(state);
             let shared = shared.clone();
+            let language = language.clone();
             ctx.show_viewport_deferred(
                 document_window_id("summary", id),
-                egui::ViewportBuilder::default().with_title(title).with_inner_size([720.0, 560.0]),
+                egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([720.0, 560.0]),
                 move |ctx, _| {
+                    set_language(&language);
                     let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
                     if ctx.input(|input| input.viewport().close_requested()) {
                         state.open = false;
@@ -870,22 +1114,37 @@ impl App {
                     }
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.heading(&state.title);
-                        ui.small("Gespeicherte Zusammenfassung – kein erneutes Lesen der PDF, keine neue KI-Anfrage.");
-                        if ui.button("Alles kopieren").clicked() { ctx.copy_text(state.text.clone()); }
-                        ui.separator();
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            readonly_text(ui, &state.text);
+                            summary_area(ui, tr("Short summary"), &state.text);
+                            if let Some(error) = &state.error {
+                                ui.colored_label(
+                                    egui::Color32::LIGHT_RED,
+                                    tr("Summary generation failed"),
+                                );
+                                ui.collapsing(tr("Technical details (original)"), |ui| {
+                                    readonly_text(ui, error);
+                                });
+                            }
+                            let text = if !state.detailed.is_empty() {
+                                state.detailed.as_str()
+                            } else if state.busy {
+                                tr("Detailed summary is being generated…")
+                            } else {
+                                tr("No saved summary available.")
+                            };
+                            summary_area(ui, tr("Detailed summary"), text);
                         });
                     });
                 },
             );
         }
         for (id, shared) in &self.chat_windows {
+            let language = language.clone();
             let state = shared.lock().unwrap_or_else(|error| error.into_inner());
             if !state.open {
                 continue;
             }
-            let title = format!("Fragen stellen – {}", state.title);
+            let title = format!("{} – {}", tr("Fragen stellen"), state.title);
             drop(state);
             let shared = shared.clone();
             let id = id.clone();
@@ -895,6 +1154,7 @@ impl App {
                 document_window_id("chat", &id),
                 egui::ViewportBuilder::default().with_title(title).with_inner_size([760.0, 680.0]),
                 move |ctx, _| {
+                    set_language(&language);
                     let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
                     if ctx.input(|input| input.viewport().close_requested()) {
                         state.open = false;
@@ -904,16 +1164,17 @@ impl App {
                     let stopping = stopping.load(Ordering::Acquire);
                     egui::TopBottomPanel::bottom("chat-input").show(ctx, |ui| {
                         if let Some(error) = &state.error {
-                            ui.colored_label(egui::Color32::LIGHT_RED, error);
+                            ui.colored_label(egui::Color32::LIGHT_RED, tr("Operation failed"));
+                            ui.collapsing(tr("Technical details (original)"), |ui| { readonly_text(ui, error); });
                         }
                         if state.busy {
-                            ui.horizontal(|ui| { ui.spinner(); ui.label("Wird geladen / beantwortet…"); });
+                            ui.horizontal(|ui| { ui.spinner(); ui.label(tr("Wird geladen / beantwortet…")); });
                             ctx.request_repaint_after(Duration::from_millis(250));
                         }
                         ui.add(egui::TextEdit::multiline(&mut state.input)
-                            .hint_text("Frage zum Dokument…").desired_rows(3).desired_width(f32::INFINITY));
+                            .hint_text(tr("Frage zum Dokument…")).desired_rows(3).desired_width(f32::INFINITY));
                         let can_send = !stopping && !state.busy && !state.input.trim().is_empty();
-                        if ui.add_enabled(can_send, egui::Button::new("Senden")).clicked() {
+                        if ui.add_enabled(can_send, egui::Button::new(tr("Senden"))).clicked() {
                             let question = state.input.clone();
                             match sender.send(Command::AskQuestion { id: id.clone(), question: question.clone() }) {
                                 Ok(()) => {
@@ -925,19 +1186,19 @@ impl App {
                             }
                             ctx.request_repaint_of(egui::ViewportId::ROOT);
                         }
-                        if stopping { ui.label("Anwendung wird beendet – keine weiteren Fragen möglich."); }
+                        if stopping { ui.label(tr("Anwendung wird beendet – keine weiteren Fragen möglich.")); }
                     });
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.heading(&state.title);
-                        ui.small("Antworten verwenden gespeicherte OCR und Zusammenfassung, auch ohne PDF. Bei langen Dokumenten können relevante Auszüge statt des gesamten Texts verwendet werden.");
-                        ui.small("Der Verlauf wird gespeichert; Antworten können Fehler enthalten.");
+                        ui.small(tr("Antworten verwenden gespeicherte OCR und Zusammenfassung, auch ohne PDF. Bei langen Dokumenten können relevante Auszüge statt des gesamten Texts verwendet werden."));
+                        ui.small(tr("Der Verlauf wird gespeichert; Antworten können Fehler enthalten."));
                         ui.separator();
                         egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
                             for message in &state.messages {
                                 ui.push_id(&message.id, |ui| {
-                                    ui.strong(if message.role == "user" { "Sie" } else { "Assistent" });
+                                    ui.strong(tr(if message.role == "user" { "Sie" } else { "Assistent" }));
                                     readonly_text(ui, &message.content);
-                                    if ui.small_button("Kopieren").clicked() { ctx.copy_text(message.content.clone()); }
+                                    if ui.small_button(tr("Kopieren")).clicked() { ctx.copy_text(message.content.clone()); }
                                     ui.separator();
                                 });
                             }
@@ -949,15 +1210,16 @@ impl App {
     }
 
     fn inbox(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Document inbox");
+        ui.heading(tr("Document inbox"));
         ui.add(
             egui::TextEdit::singleline(&mut self.search)
-                .hint_text("Search name, path, metadata…")
+                .hint_text(tr("Search name, path, metadata…"))
                 .desired_width(f32::INFINITY),
         );
+        let mut select_visible = false;
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("status-filter")
-                .selected_text(&self.filter)
+                .selected_text(tr(&self.filter))
                 .show_ui(ui, |ui| {
                     for status in [
                         "All",
@@ -971,26 +1233,51 @@ impl App {
                         "retry_pending",
                         "filed",
                     ] {
-                        ui.selectable_value(&mut self.filter, status.into(), status);
+                        ui.selectable_value(&mut self.filter, status.into(), tr(status));
                     }
                 });
             egui::ComboBox::from_id_salt("sort")
-                .selected_text(["Newest", "Oldest", "Filename", "Status"][self.sort])
+                .selected_text(tr(["Newest", "Oldest", "Filename", "Status"][self.sort]))
                 .show_ui(ui, |ui| {
                     for (index, label) in ["Newest", "Oldest", "Filename", "Status"]
                         .iter()
                         .enumerate()
                     {
-                        ui.selectable_value(&mut self.sort, index, *label);
+                        ui.selectable_value(&mut self.sort, index, tr(label));
                     }
                 });
+            if ui.small_button(tr("Select visible")).clicked() {
+                select_visible = true;
+            }
+            if ui.small_button(tr("Clear")).clicked() {
+                self.selected.clear();
+            }
+            if ui
+                .add_enabled(
+                    !self.selected.is_empty(),
+                    egui::Button::new(tr("Batch file…")),
+                )
+                .clicked()
+            {
+                self.prepare_plan(true);
+            }
+            if ui
+                .add_enabled(
+                    !self.selected.is_empty(),
+                    egui::Button::new(tr("Batch rename…")),
+                )
+                .clicked()
+            {
+                self.prepare_plan(false);
+            }
         });
         let needle = self.search.to_lowercase();
         let mut docs: Vec<_> = self
             .documents
             .iter()
             .filter(|doc| {
-                (self.filter == "All" || doc.status == self.filter)
+                doc.status != "filed"
+                    && (self.filter == "All" || doc.status == self.filter)
                     && (needle.is_empty()
                         || format!(
                             "{} {} {} {:?}",
@@ -1001,6 +1288,9 @@ impl App {
             })
             .cloned()
             .collect();
+        if select_visible {
+            self.selected.extend(docs.iter().map(|d| d.id.clone()));
+        }
         match self.sort {
             0 => docs.sort_by_key(|doc| std::cmp::Reverse(doc.modified_at)),
             1 => docs.sort_by_key(|doc| doc.modified_at),
@@ -1028,244 +1318,210 @@ impl App {
                 self.preview_key = None;
             }
         }
-        ui.horizontal_wrapped(|ui| {
-            if ui.small_button("Select visible").clicked() {
-                self.selected.extend(docs.iter().map(|doc| doc.id.clone()));
-            }
-            if ui.small_button("Clear").clicked() {
-                self.selected.clear();
-            }
-            ui.label(format!("{} selected", self.selected.len()));
-        });
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(!self.selected.is_empty(), egui::Button::new("Batch file…"))
-                .clicked()
-            {
-                self.prepare_plan(true);
-            }
-            if ui
-                .add_enabled(
-                    !self.selected.is_empty(),
-                    egui::Button::new("Batch rename…"),
-                )
-                .clicked()
-            {
-                self.prepare_plan(false);
-            }
-        });
         ui.separator();
-        egui::ScrollArea::vertical()
-            .id_salt("inbox-scroll")
-            .show(ui, |ui| {
+        use egui_extras::{Column, TableBuilder};
+        TableBuilder::new(ui)
+            .id_salt("inbox-table")
+            .striped(true)
+            .resizable(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::initial(240.0).at_least(100.0).clip(true))
+            .column(Column::initial(260.0).at_least(100.0).clip(true))
+            .column(Column::remainder().at_least(150.0).clip(true))
+            .column(Column::initial(85.0))
+            .column(Column::initial(65.0))
+            .header(28.0, |mut row| {
+                for title in [
+                    "Original filename",
+                    "New filename",
+                    "Suggested path",
+                    "OCR",
+                    "Move",
+                ] {
+                    row.col(|ui| {
+                        ui.strong(tr(title));
+                    });
+                }
+            })
+            .body(|mut body| {
                 for doc in docs {
-                    ui.push_id(&doc.id, |ui| {
-                        ui.horizontal(|ui| {
+                    body.row(34.0, |mut row| {
+                        row.col(|ui| {
                             let mut selected = self.selected.contains(&doc.id);
-                            if ui
-                                .checkbox(&mut selected, "")
-                                .on_hover_text("Include in batch")
-                                .changed()
-                            {
+                            if ui.checkbox(&mut selected, "").changed() {
                                 if selected {
                                     self.selected.insert(doc.id.clone());
                                 } else {
                                     self.selected.remove(&doc.id);
                                 }
                             }
-                            let filename = Path::new(&doc.path)
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy();
-                            let label = format!("{filename}\n{}", doc.status);
                             let response = ui
-                                .selectable_label(self.focused.as_ref() == Some(&doc.id), label)
-                                .on_hover_text(&doc.path);
-                            response.context_menu(|ui| self.document_menu(ui, &doc));
-                            if response.clicked() && self.focused.as_ref() != Some(&doc.id) {
+                                .add(
+                                    egui::Button::selectable(
+                                        self.focused.as_ref() == Some(&doc.id),
+                                        &doc.original_name,
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&doc.original_name);
+                            if response.clicked() {
                                 self.focused = Some(doc.id.clone());
                                 self.page = 0;
                                 self.preview_key = None;
                                 self.preview_image = None;
                             }
-                        })
-                        .response
-                        .context_menu(|ui| self.document_menu(ui, &doc));
-                        if doc.correction_state == CorrectionState::Fallback {
-                            ui.colored_label(PROCESSING_WARNING_COLOR, "Fresh OCR used")
-                                .on_hover_text(FRESH_OCR_TOOLTIP);
-                        }
-                        show_processing_notices(ui, &doc);
-                        if !doc.duplicate_paths.is_empty() {
-                            ui.colored_label(
-                                egui::Color32::YELLOW,
-                                "Duplicate bytes — never auto-deleted",
-                            );
-                        }
-                        ui.separator();
+                            response.context_menu(|ui| self.document_menu(ui, &doc));
+                        });
+                        row.col(|ui| {
+                            let current = self.choice(&doc).name.clone();
+                            let mut name = current.clone();
+                            egui::ComboBox::from_id_salt(("name", &doc.id))
+                                .selected_text(&name)
+                                .width(ui.available_width().max(80.0))
+                                .show_ui(ui, |ui| {
+                                    for suggested in &doc.names {
+                                        ui.selectable_value(
+                                            &mut name,
+                                            suggested.clone(),
+                                            suggested,
+                                        );
+                                    }
+                                });
+                            if name != current {
+                                self.choice(&doc).name = name.clone();
+                                self.send(Command::Rename {
+                                    id: doc.id.clone(),
+                                    name,
+                                });
+                            }
+                        });
+                        row.col(|ui| {
+                            let roots = self.config.archive.roots.clone();
+                            let choice = self.choice(&doc);
+                            let label = choice
+                                .destination
+                                .as_ref()
+                                .map(|d| destination_label(d, &roots))
+                                .unwrap_or_else(|| tr("Choose a folder…").into());
+                            egui::ComboBox::from_id_salt(("path", &doc.id))
+                                .selected_text(label)
+                                .width(ui.available_width().max(80.0))
+                                .show_ui(ui, |ui| {
+                                    for destination in &doc.destinations {
+                                        let selected =
+                                            choice.destination.as_ref().is_some_and(|d| {
+                                                d.path == destination.path
+                                                    && d.new_components
+                                                        == destination.new_components
+                                            });
+                                        if ui
+                                            .selectable_label(
+                                                selected,
+                                                destination_label(destination, &roots),
+                                            )
+                                            .on_hover_text(&destination.reason)
+                                            .clicked()
+                                        {
+                                            choice.destination = Some(destination.clone());
+                                            choice.approve_new = false;
+                                        }
+                                    }
+                                    if choice
+                                        .destination
+                                        .as_ref()
+                                        .is_some_and(|d| !d.new_components.is_empty())
+                                    {
+                                        ui.separator();
+                                        ui.checkbox(&mut choice.approve_new, tr("Create folder"))
+                                            .on_hover_text(tr(
+                                                "Explicitly approve creating the suggested folder.",
+                                            ));
+                                    }
+                                });
+                        });
+                        row.col(|ui| {
+                            let status = if doc.pages.is_empty() {
+                                "Pending"
+                            } else if doc.correction_state == CorrectionState::Fallback {
+                                "Fallback"
+                            } else {
+                                "Available"
+                            };
+                            if ui
+                                .button(tr(status))
+                                .on_hover_text(tr("Show OCR details"))
+                                .clicked()
+                            {
+                                self.ocr_dialog = Some(doc.clone());
+                            }
+                        });
+                        row.col(|ui| {
+                            let choice = self.choice(&doc).clone();
+                            let enabled = can_file(&doc)
+                                && choice.destination.as_ref().is_some_and(|d| {
+                                    d.new_components.is_empty() || choice.approve_new
+                                });
+                            if ui
+                                .add_enabled(enabled, egui::Button::new("➜"))
+                                .on_hover_text(tr("Move to archive"))
+                                .clicked()
+                                && let Some(destination) = choice.destination
+                            {
+                                self.send(Command::File {
+                                    id: doc.id.clone(),
+                                    destination,
+                                    approve_new: choice.approve_new,
+                                });
+                            }
+                        });
+                        row.response()
+                            .context_menu(|ui| self.document_menu(ui, &doc));
                     });
                 }
             });
     }
 
     fn details(&mut self, ui: &mut egui::Ui) {
-        ui.heading(if self.view == View::Test {
-            "Read-only test results"
-        } else {
-            "Document details"
-        });
+        ui.heading(tr("Read-only test results"));
         let Some(doc) = self.current_document() else {
-            ui.label("Select a document to review prepared suggestions.");
+            ui.label(tr("Select a document to review prepared suggestions."));
             return;
         };
-        let test = self.view == View::Test;
-        egui::ScrollArea::vertical().id_salt("details-scroll").show(ui, |ui| {
-            ui.label(format!("Original: {}", doc.original_name));
-            ui.label(format!("Current: {}", doc.path));
-            ui.label(format!("Status: {} · Attempts: {}", doc.status, doc.attempts));
-            ui.label(format!("OCR correction: {}", match doc.correction_state {
-                CorrectionState::Pending => "Pending",
-                CorrectionState::Completed => "Completed",
-                CorrectionState::Fallback => "Fresh OCR used",
-                CorrectionState::Disabled => "Disabled",
-            })).on_hover_text(if doc.correction_state == CorrectionState::Fallback { FRESH_OCR_TOOLTIP } else { "Saved OCR correction outcome." });
-            self.document_actions(ui, &doc);
-            show_processing_notices(ui, &doc);
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Open PDF").clicked() { Self::open(&doc.path); }
-                if ui.button("Open containing folder").clicked()
-                    && let Some(parent) = Path::new(&doc.path).parent() {
-                    Self::open(parent);
+        egui::ScrollArea::vertical()
+            .id_salt("details-scroll")
+            .show(ui, |ui| {
+                ui.label(&doc.original_name);
+                self.document_actions(ui, &doc);
+                show_processing_notices(ui, &doc);
+                ui.heading(tr("Filename"));
+                for name in &doc.names {
+                    ui.label(name);
                 }
-                if !test {
-                    if ui.button("Retry").clicked() { self.send(Command::Retry(doc.id.clone())); }
-                    if ui.add_enabled(!self.exit_started, egui::Button::new("Retry OCR correction"))
-                        .on_hover_text("Retry OCR correction and analysis using the saved OCR.")
-                        .clicked() { self.send(Command::Reanalyze(doc.id.clone())); }
-                    if ui.add_enabled(!self.exit_started && can_use_fresh_ocr(&doc), egui::Button::new("Continue with fresh OCR"))
-                        .on_hover_text("Use saved fresh OCR without LLM correction. Keep the original PDF text layer.")
-                        .clicked() { self.send(Command::UseFreshOcr(doc.id.clone())); }
+                ui.heading(tr("Suggested path"));
+                for destination in &doc.destinations {
+                    ui.label(destination_label(destination, &self.config.archive.roots));
+                }
+                if let Some(metadata) = &doc.metadata {
+                    summary_area(ui, tr("Short summary"), &metadata.summary);
+                    summary_area(ui, tr("Detailed summary"), &metadata.detailed_summary);
                 }
             });
-            ui.separator();
-            ui.heading("Filename");
-            let choice = self.choice(&doc);
-            for name in &doc.names { ui.radio_value(&mut choice.name, name.clone(), name); }
-            ui.label("Custom filename (independent of destination)");
-            ui.text_edit_singleline(&mut choice.name);
-            let name = choice.name.clone();
-            if !test && ui.button("Rename only").clicked() {
-                self.send(Command::Rename { id: doc.id.clone(), name });
-            }
-            ui.separator();
-            ui.heading("Filing destination");
-            let choice = self.choice(&doc);
-            for (index, destination) in doc.destinations.iter().enumerate() {
-                let selected = choice.destination.as_ref().is_some_and(|d| d.path == destination.path);
-                let new = if destination.new_components.is_empty() { "" } else { " [NEW FOLDER]" };
-                if ui.radio(selected, format!("{}. {}{new}", index + 1, destination.path)).clicked() {
-                    choice.destination = Some(destination.clone());
-                    choice.approve_new = false;
-                }
-                ui.small(&destination.reason);
-            }
-            if ui.button("Choose existing folder…").clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_folder() {
-                    choice.destination = Some(Destination {
-                        directory_id: String::new(), path: path.to_string_lossy().into(),
-                        reason: "Explicit manual folder selection".into(), new_components: vec![],
-                    });
-                    choice.approve_new = false;
-            }
-            if let Some(destination) = choice.destination.clone() {
-                ui.label(format!("Selected: {}", destination.path));
-                let new = !destination.new_components.is_empty();
-                if new {
-                    ui.colored_label(egui::Color32::YELLOW, format!("Will create: {}", destination.new_components.join(" / ")));
-                    ui.checkbox(&mut choice.approve_new, "I explicitly approve creating this directory");
-                }
-                let approved = choice.approve_new;
-                if ui.button("Open destination").clicked() { Self::open(&destination.path); }
-                if !test && ui.add_enabled(can_file(&doc) && (!new || approved), egui::Button::new("Preview filing…")).clicked() {
-                    self.plan = vec![Plan { id: doc.id.clone(), source: doc.path.clone(),
-                        name: Path::new(&doc.path).file_name().unwrap_or_default().to_string_lossy().into(),
-                        destination: Some(destination), approve_new: approved }];
-                    self.plan_filing = true;
-                }
-                ui.small("Filing retains the current filename. Use Rename only first to change it.");
-            }
-            if let Some(metadata) = &doc.metadata {
-                ui.separator();
-                ui.collapsing("Structured metadata", |ui| {
-                    ui.label(&metadata.summary);
-                    let mut json = serde_json::to_string_pretty(metadata).unwrap_or_default();
-                    ui.add(egui::TextEdit::multiline(&mut json).code_editor().desired_rows(12).interactive(false));
-                });
-            }
-            if !doc.duplicate_paths.is_empty() {
-                ui.collapsing("Duplicate matches", |ui| {
-                    for path in &doc.duplicate_paths {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(path);
-                            if ui.button("Open match").clicked() { Self::open(path); }
-                            if ui.button("Compare externally").clicked() {
-                                Self::open(&doc.path);
-                                Self::open(path);
-                            }
-                        });
-                    }
-                    ui.small("Hash equality detects identical bytes only. Compare opens this PDF and the selected match in your external viewer.");
-                    if !test && doc.status == "duplicate" && ui.button("Move this inbox duplicate to Recycle Bin…").clicked() {
-                        self.recycle_target = Some(doc.clone());
-                        self.recycle_acknowledged = false;
-                    }
-                });
-            }
-            ui.separator();
-            ui.colored_label(egui::Color32::YELLOW,
-                "LLM corrections can change numbers, dates and identifiers incorrectly. The visible scan is authoritative.");
-            ui.small("Replacing the embedded text layer discards the old text and cannot be undone. Rename/move undo does not restore OCR.");
-            ui.collapsing("Inspect OCR and corrected text", |ui| {
-                let count = doc.pages.len().max(doc.corrected_pages.len());
-                for index in 0..count {
-                    ui.collapsing(format!("Page {}", index + 1), |ui| {
-                        if let Some(page) = doc.pages.get(index) {
-                            ui.label("Original embedded text (additional evidence)");
-                            readonly_text(ui, &page.original_text);
-                            ui.label("Fresh OCR");
-                            readonly_text(ui, &page.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n"));
-                        }
-                        if let Some(page) = doc.corrected_pages.get(index) {
-                            ui.label(if doc.correction_fallback_pages.contains(&page.number) {
-                                "Fresh OCR fallback (not LLM-corrected)"
-                            } else if doc.correction_state == CorrectionState::Disabled {
-                                "Fresh OCR (correction disabled)"
-                            } else {
-                                "LLM-corrected text (not visually verified)"
-                            });
-                            readonly_text(ui, &page.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n"));
-                        }
-                    });
-                }
-                if count == 0 { ui.label("OCR text is not available yet."); }
-            });
-        });
     }
 
     fn preview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("PDF preview");
+        ui.heading(tr("PDF preview"));
         let Some(doc) = self.current_document() else {
-            ui.label("No document selected.");
+            ui.label(tr("No document selected."));
             return;
         };
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(self.page > 0, egui::Button::new("Previous"))
+                .add_enabled(self.page > 0, egui::Button::new(tr("Previous")))
                 .clicked()
             {
                 self.page -= 1;
             }
-            ui.label("Page");
+            ui.label(tr("Page"));
             let mut display_page = self.page + 1;
             if ui
                 .add(egui::DragValue::new(&mut display_page).range(1..=100_000))
@@ -1273,7 +1529,7 @@ impl App {
             {
                 self.page = display_page - 1;
             }
-            if ui.button("Next").clicked() {
+            if ui.button(tr("Next")).clicked() {
                 self.page += 1;
             }
             if !doc.pages.is_empty() {
@@ -1281,14 +1537,29 @@ impl App {
                 self.page = self.page.min(doc.pages.len() - 1);
             }
             ui.add(egui::Slider::new(&mut self.zoom, 0.25..=3.0).text("Zoom"));
-            ui.selectable_value(&mut self.fit, 0, "Actual");
-            ui.selectable_value(&mut self.fit, 1, "Fit width");
-            ui.selectable_value(&mut self.fit, 2, "Fit page");
+            ui.selectable_value(&mut self.fit, 0, tr("Actual"));
+            ui.selectable_value(&mut self.fit, 1, tr("Fit width"));
+            ui.selectable_value(&mut self.fit, 2, tr("Fit page"));
         });
+        let page_size = doc
+            .pages
+            .iter()
+            .find(|p| p.number == self.page + 1)
+            .map(|p| egui::vec2(p.width, p.height))
+            .unwrap_or(egui::vec2(595.0, 842.0));
+        let available = ui.available_size();
+        let display_scale = match self.fit {
+            1 => available.x / page_size.x,
+            2 => (available.x / page_size.x).min(available.y / page_size.y),
+            _ => 1.0,
+        }
+        .max(0.01)
+            * self.zoom;
+        let render_scale = (display_scale * ctx.pixels_per_point() * 1.5).clamp(2.0, 6.0);
         let key = (
             PathBuf::from(&doc.path),
             self.page + 1,
-            (self.zoom * 10.0).round() as u32,
+            ((render_scale * 4.0).ceil() * 2.5) as u32,
         );
         if self.preview_key.as_ref() != Some(&key) {
             self.preview_key = Some(key.clone());
@@ -1303,11 +1574,11 @@ impl App {
         if self.preview_pending {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Rendering page…");
+                ui.label(tr("Rendering page…"));
             });
         }
         if let Some(texture) = &self.preview_image {
-            let native = texture.size_vec2();
+            let native = texture.size_vec2() / (key.2 as f32 / 10.0);
             let available = ui.available_size();
             let scale = match self.fit {
                 1 => (available.x / native.x).max(0.01),
@@ -1315,11 +1586,20 @@ impl App {
                     .min(available.y / native.y)
                     .max(0.01),
                 _ => 1.0,
-            };
+            } * self.zoom;
             egui::ScrollArea::both()
                 .id_salt("pdf-scroll")
                 .show(ui, |ui| {
-                    ui.add(egui::Image::new(texture).fit_to_exact_size(native * scale));
+                    let response =
+                        ui.add(egui::Image::new(texture).fit_to_exact_size(native * scale));
+                    let pages = if doc.corrected_pages.is_empty() {
+                        &doc.pages
+                    } else {
+                        &doc.corrected_pages
+                    };
+                    if let Some(page) = pages.iter().find(|p| p.number == self.page + 1) {
+                        pdf_text_layer(ui, page, response.rect);
+                    }
                 });
         }
         // The worker has no GUI dependency; poll its channel at a bounded interval.
@@ -1364,40 +1644,41 @@ impl App {
         let mut open = true;
         let mut execute = false;
         let mut cancel = false;
-        egui::Window::new(if self.plan_filing {
+        egui::Window::new(tr(if self.plan_filing {
             "Confirm filing plan"
         } else {
             "Confirm rename plan"
-        })
+        }))
         .open(&mut open)
         .resizable(true)
         .default_width(760.0)
         .show(ctx, |ui| {
-            ui.label(
+            ui.label(tr(
                 "Each item is revalidated by the engine. Conflicts never overwrite another file.",
-            );
-            ui.label("Results and individual failures appear in the inbox and operation history.");
+            ));
+            ui.label(tr("Results and individual failures appear in the inbox and operation history."));
             let mut valid = true;
             egui::ScrollArea::vertical()
                 .max_height(480.0)
                 .show(ui, |ui| {
                     for item in &mut self.plan {
                         ui.push_id(&item.id, |ui| {
-                            ui.label(&item.source);
+                            ui.label(relative_path(&item.source, &self.config.archive.roots));
                             if self.plan_filing {
                                 if let Some(destination) = &item.destination {
-                                    ui.label(format!("→ {} / {}", destination.path, item.name));
+                                    ui.label(format!("→ {}\\{}", destination_label(destination, &self.config.archive.roots), item.name));
                                     if !destination.new_components.is_empty() {
                                         ui.colored_label(
                                             egui::Color32::YELLOW,
                                             format!(
-                                                "NEW: {}",
+                                                "{}: {}",
+                                                tr("New folder"),
                                                 destination.new_components.join(" / ")
                                             ),
                                         );
                                         ui.checkbox(
                                             &mut item.approve_new,
-                                            "Approve this new directory",
+                                            tr("Approve this new directory"),
                                         );
                                         valid &= item.approve_new;
                                     }
@@ -1405,13 +1686,13 @@ impl App {
                                     if target.exists() {
                                         ui.colored_label(
                                             egui::Color32::YELLOW,
-                                            "Target exists; engine will resolve safely or reject.",
+                                            tr("Target exists; engine will resolve safely or reject."),
                                         );
                                     }
                                 } else {
                                     ui.colored_label(
                                         egui::Color32::LIGHT_RED,
-                                        "No destination selected — choose one in Details.",
+                                        tr("No destination selected — choose one in the table."),
                                     );
                                     valid = false;
                                 }
@@ -1429,10 +1710,10 @@ impl App {
             execute = ui
                 .add_enabled(
                     valid,
-                    egui::Button::new(format!("Confirm {} operations", self.plan.len())),
+                    egui::Button::new(format!("{} ({})", tr("Confirm operations"), self.plan.len())),
                 )
                 .clicked();
-            cancel = ui.button("Cancel").clicked();
+            cancel = ui.button(tr("Cancel")).clicked();
         });
         if execute {
             let plan = std::mem::take(&mut self.plan);
@@ -1458,24 +1739,24 @@ impl App {
     }
 
     fn history(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Operation history");
-        ui.label("Undo is identity-checked and never overwrites. OCR text-layer replacement is not reversible.");
-        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Filter history…"));
+        ui.heading(tr("Operation history"));
+        ui.label(tr("Undo is identity-checked and never overwrites. OCR text-layer replacement is not reversible."));
+        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(tr("Filter history…")));
         let needle = self.search.to_lowercase();
         let operations = self.operations.clone();
         let documents = self.documents.clone();
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Saved documents");
-            ui.small("Alle gespeicherten Dokumente, auch ohne Dateivorgang oder vorhandene PDF.");
+            ui.heading(tr("Saved documents"));
+            ui.small(tr("Alle gespeicherten Dokumente, auch ohne Dateivorgang oder vorhandene PDF."));
             for doc in documents.iter().filter(|doc| {
                 format!("{} {} {} {:?}", doc.original_name, doc.path, doc.status, doc.metadata)
                     .to_lowercase().contains(&needle)
             }) {
                 let row = ui.group(|ui| {
-                    let label = ui.add(egui::Label::new(format!("{}\n{} · {}", doc.original_name, doc.path, doc.status)).sense(egui::Sense::click()));
+                    let label = ui.add(egui::Label::new(format!("{}\n{} · {}", doc.original_name, self.display_path(&doc.path), tr(&doc.status))).sense(egui::Sense::click()));
                     label.context_menu(|ui| self.document_menu(ui, doc));
                     self.document_actions(ui, doc);
-                    if ui.button("Review document").clicked() {
+                    if ui.button(tr("Review document")).clicked() {
                         self.focused = Some(doc.id.clone());
                         self.page = 0;
                         self.preview_key = None;
@@ -1485,7 +1766,7 @@ impl App {
                 row.response.context_menu(|ui| self.document_menu(ui, doc));
             }
             ui.separator();
-            ui.heading("Operations");
+            ui.heading(tr("Operations"));
             for operation in operations.iter().rev().filter(|op| {
                 format!("{} {} {} {}", op.source, op.destination, op.kind, op.status)
                     .to_lowercase()
@@ -1495,28 +1776,28 @@ impl App {
                 let row = ui.group(|ui| {
                     let label = ui.add(egui::Label::new(format!(
                         "{} · {} · {}",
-                        operation.timestamp, operation.kind, operation.status
+                        operation.timestamp, tr(&operation.kind), tr(&operation.status)
                     )).sense(egui::Sense::click()));
                     if let Some(doc) = document {
                         label.context_menu(|ui| self.document_menu(ui, doc));
                     }
-                    let label = ui.add(egui::Label::new(format!("{} → {}", operation.source, operation.destination)).sense(egui::Sense::click()));
+                    let label = ui.add(egui::Label::new(format!("{} → {}", self.display_path(&operation.source), self.display_path(&operation.destination))).sense(egui::Sense::click()));
                     if let Some(doc) = document {
                         label.context_menu(|ui| self.document_menu(ui, doc));
                         self.document_actions(ui, doc);
                     }
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Open destination").clicked() {
+                        if ui.button(tr("Open destination")).clicked() {
                             Self::open(&operation.destination);
                         }
-                        if ui.button("Review document").clicked() {
+                        if ui.button(tr("Review document")).clicked() {
                             self.focused = Some(operation.document_id.clone());
                             self.view = View::Inbox;
                         }
-                        if ui.button("Undo").clicked() {
+                        if ui.button(tr("Undo")).clicked() {
                             self.send(Command::Undo(operation.id.clone()));
                         }
-                        if ui.button("Recover to…").on_hover_text("Choose an unoccupied recovery filename when the original undo path is occupied. No files are overwritten.").clicked()
+                        if ui.button(tr("Recover to…")).on_hover_text(tr("Choose an unoccupied recovery filename when the original undo path is occupied. No files are overwritten.")).clicked()
                             && let Some(path) = rfd::FileDialog::new()
                                 .set_file_name(Path::new(&operation.source).file_name().unwrap_or_default().to_string_lossy())
                                 .add_filter("PDF", &["pdf"]).save_file()
@@ -1533,13 +1814,13 @@ impl App {
     }
 
     fn test_toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Non-destructive test mode");
-        ui.label("Never renames, moves, rewrites or creates archive folders. Use Settings to test an unsaved draft.");
+        ui.heading(tr("Non-destructive test mode"));
+        ui.label(tr("Never renames, moves, rewrites or creates archive folders. Use Settings to test an unsaved draft."));
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
                     !self.test_busy,
-                    egui::Button::new("Select sample PDF and test…"),
+                    egui::Button::new(tr("Select sample PDF and test…")),
                 )
                 .clicked()
                 && let Some(path) = rfd::FileDialog::new()
@@ -1552,7 +1833,7 @@ impl App {
             }
             if self.test_busy {
                 ui.spinner();
-                ui.label("Analyzing sample in background…");
+                ui.label(tr("Analyzing sample in background…"));
             }
         });
         ui.separator();
@@ -1584,21 +1865,22 @@ impl App {
         let mut open = true;
         let mut confirmed = false;
         let mut cancel = false;
-        egui::Window::new("Confirm PDF import")
+        egui::Window::new(tr("Confirm PDF import"))
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(format!(
-                    "Import {} PDF(s) into {}",
+                    "{} {} PDF → {}",
+                    tr("Import"),
                     self.dropped.len(),
                     self.config.inbox.path.display()
                 ));
                 ui.colored_label(
                     egui::Color32::YELLOW,
-                    "Default: MOVE external originals into the inbox. This changes their location.",
+                    tr("Default: MOVE external originals into the inbox. This changes their location."),
                 );
                 ui.checkbox(
                     &mut self.copy_import,
-                    "Copy instead (keep external originals; may create duplicates)",
+                    tr("Copy instead (keep external originals; may create duplicates)"),
                 );
                 egui::ScrollArea::vertical()
                     .max_height(250.0)
@@ -1610,10 +1892,10 @@ impl App {
                 confirmed = ui
                     .add_enabled(
                         self.config.general.setup_complete,
-                        egui::Button::new("Confirm import"),
+                        egui::Button::new(tr("Confirm import")),
                     )
                     .clicked();
-                cancel = ui.button("Cancel").clicked();
+                cancel = ui.button(tr("Cancel")).clicked();
             });
         if confirmed {
             let paths = std::mem::take(&mut self.dropped);
@@ -1634,21 +1916,21 @@ impl App {
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::new("recycle-confirmation")).show(ctx, |ui| {
             ui.set_max_width(640.0);
-            ui.heading("Confirm removal of inbox duplicate");
-            ui.colored_label(egui::Color32::LIGHT_RED, "This removes the selected PDF from your inbox and sends it to the Windows Recycle Bin.");
-            ui.label("Only this file will be removed:");
+            ui.heading(tr("Confirm removal of inbox duplicate"));
+            ui.colored_label(egui::Color32::LIGHT_RED, tr("This removes the selected PDF from your inbox and sends it to the Windows Recycle Bin."));
+            ui.label(tr("Only this file will be removed:"));
             ui.monospace(&document.path);
-            ui.label("These matching files will NOT be removed:");
+            ui.label(tr("These matching files will NOT be removed:"));
             egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                 for path in &document.duplicate_paths { ui.monospace(path); }
             });
-            ui.small("The engine rechecks the file hash, inbox containment, and a surviving duplicate before removal. Restoring from the Windows Recycle Bin is separate from application Undo.");
-            ui.checkbox(&mut self.recycle_acknowledged, "I reviewed the paths and explicitly approve recycling this inbox file.");
+            ui.small(tr("The engine rechecks the file hash, inbox containment, and a surviving duplicate before removal. Restoring from the Windows Recycle Bin is separate from application Undo."));
+            ui.checkbox(&mut self.recycle_acknowledged, tr("I reviewed the paths and explicitly approve recycling this inbox file."));
             ui.horizontal(|ui| {
-                cancel = ui.button("Cancel — keep file").clicked();
+                cancel = ui.button(tr("Cancel — keep file")).clicked();
                 confirm = ui.add_enabled(
                     self.recycle_acknowledged && !self.exit_started,
-                    egui::Button::new("Confirm: move to Recycle Bin").fill(egui::Color32::from_rgb(130, 35, 35)),
+                    egui::Button::new(tr("Confirm: move to Recycle Bin")).fill(egui::Color32::from_rgb(130, 35, 35)),
                 ).clicked();
             });
         });
@@ -1671,19 +1953,19 @@ impl App {
         let mut save = false;
         let mut cancel = false;
         let mut config_to_save = None;
-        egui::Window::new(if setup { "Welcome to ScanPilot — setup required" } else { "Settings" })
+        egui::Window::new(tr(if setup { "Welcome to ScanPilot — setup required" } else { "Settings" }))
             .open(&mut open).resizable(true).default_width(850.0).default_height(680.0).show(ctx, |ui| {
                 if setup {
-                    ui.colored_label(egui::Color32::YELLOW, "Monitoring is gated until setup is completed. Choose an inbox, archive roots and an installed Ollama model.");
+                    ui.colored_label(egui::Color32::YELLOW, tr("Monitoring is gated until setup is completed. Choose an inbox, archive roots and an installed Ollama model."));
                 }
                 ui.horizontal(|ui| {
-                    if ui.selectable_label(!self.raw_editor, "Categorized settings").clicked() && self.raw_editor {
+                    if ui.selectable_label(!self.raw_editor, tr("Categorized settings")).clicked() && self.raw_editor {
                             match toml::from_str::<Config>(&self.raw_config) {
                                 Ok(config) => { self.draft = config; self.raw_editor = false; }
                                 Err(error) => self.errors.push(format!("Invalid TOML: {error}")),
                             }
                     }
-                    if ui.selectable_label(self.raw_editor, "Full TOML editor").clicked() {
+                    if ui.selectable_label(self.raw_editor, tr("Full TOML editor")).clicked() {
                         self.raw_config = toml::to_string_pretty(&self.draft).unwrap_or_default();
                         self.raw_editor = true;
                     }
@@ -1696,7 +1978,7 @@ impl App {
                         let categories = ["General", "Ollama", "Directories", "Naming", "OCR & Text Processing", "Notifications", "Indexing", "Advanced", "Prompts"];
                         ui.horizontal_wrapped(|ui| {
                             for (index, category) in categories.iter().enumerate() {
-                                ui.selectable_value(&mut self.settings_category, index, *category);
+                                ui.selectable_value(&mut self.settings_category, index, tr(category));
                             }
                         });
                         ui.separator();
@@ -1705,11 +1987,11 @@ impl App {
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    save = ui.button(if setup { "Validate and complete setup" } else { "Validate and save" }).clicked();
-                    cancel = ui.button("Cancel").clicked();
-                    ui.small("Settings apply to future jobs. Existing jobs retain their safe stage boundaries.");
+                    save = ui.button(tr(if setup { "Validate and complete setup" } else { "Validate and save" })).clicked();
+                    cancel = ui.button(tr("Cancel")).clicked();
+                    ui.small(tr("Settings apply to future jobs. Existing jobs retain their safe stage boundaries."));
                 });
-                if ui.add_enabled(!self.test_busy, egui::Button::new("Test draft with sample PDF…")).clicked() {
+                if ui.add_enabled(!self.test_busy, egui::Button::new(tr("Test draft with sample PDF…"))).clicked() {
                     let candidate = validated_test_config(&self.draft, self.raw_editor.then_some(self.raw_config.as_str()));
                     match candidate {
                         Ok(config) => {
@@ -1744,6 +2026,9 @@ impl App {
         if let Some(config) = config_to_save {
             self.send(Command::Configure(config.clone()));
             self.config = config;
+            if let Some(tray) = &self._tray {
+                tray.set_language(&self.config.general.language, self.paused);
+            }
             self.settings = false;
             self.status =
                 "Configuration submitted; worker will report validation/save errors.".into();
@@ -1755,32 +2040,40 @@ impl App {
     fn settings_fields(&mut self, ui: &mut egui::Ui) {
         match self.settings_category {
             1 => {
-                ui.label("Ollama base URL");
-                ui.text_edit_singleline(&mut self.draft.ollama.base_url);
+                ui.label(tr("Ollama base URL")).on_hover_text(tr(
+                    "Local or private LAN Ollama server, including port. No cloud endpoints.",
+                ));
+                ui.text_edit_singleline(&mut self.draft.ollama.base_url)
+                    .on_hover_text(tr(
+                        "Local or private LAN Ollama server, including port. No cloud endpoints.",
+                    ));
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
                             self.model_discovery.is_none(),
-                            egui::Button::new("Test connection / discover models"),
+                            egui::Button::new(tr("Test connection / discover models")),
                         )
                         .clicked()
                     {
-                        let config = self.draft.clone();
-                        let app_dir = self.app_dir.clone();
-                        let (sender, receiver) = mpsc::channel();
-                        self.model_discovery = Some(receiver);
-                        std::thread::spawn(move || {
-                            let result = crate::llm::Ollama::new(&config, &app_dir)
-                                .and_then(|client| client.models())
-                                .map_err(|error| format!("{error:#}"));
-                            let _ = sender.send(result);
-                        });
+                        self.discover_models();
                     }
                     if self.model_discovery.is_some() {
                         ui.spinner();
                     }
-                    ui.small("Tests the draft URL without enabling inbox processing.");
+                    ui.small(tr("Tests the draft URL without enabling inbox processing."));
                 });
+                model_selector(
+                    ui,
+                    "Summary model",
+                    &mut self.draft.ollama.summary_model,
+                    &self.models,
+                );
+                model_selector(
+                    ui,
+                    "Question model",
+                    &mut self.draft.ollama.question_model,
+                    &self.models,
+                );
                 model_selector(
                     ui,
                     "Analysis model",
@@ -1799,14 +2092,21 @@ impl App {
                     &mut self.draft.ollama.embedding_model,
                     &self.models,
                 );
+                let previous_model_directory = self.draft.ollama.model_directory.clone();
                 folder_field(
                     ui,
                     "Model storage directory",
                     &mut self.draft.ollama.model_directory,
                 );
+                if self.draft.ollama.model_directory != previous_model_directory {
+                    self.models
+                        .extend(local_model_names(&self.draft.ollama.model_directory));
+                    self.models.sort();
+                    self.models.dedup();
+                }
                 ui.horizontal(|ui| {
-                    ui.label("Ollama executable");
-                    if ui.button("Choose executable…").clicked()
+                    ui.label(tr("Ollama executable")).on_hover_text(tr("Path to the local Ollama executable. Does not install or download models."));
+                    if ui.button(tr("Choose executable…")).on_hover_text(tr("Path to the local Ollama executable. Does not install or download models.")).clicked()
                         && let Some(path) = rfd::FileDialog::new()
                             .add_filter("Executable", &["exe"])
                             .pick_file()
@@ -1825,11 +2125,18 @@ impl App {
                 );
             }
             3 => {
-                ui.label("Filename template");
-                ui.text_edit_singleline(&mut self.draft.naming.template);
+                ui.label(tr("Filename template")).on_hover_text(tr(
+                    "Combine placeholders with literal text to build filenames.",
+                ));
+                ui.text_edit_singleline(&mut self.draft.naming.template)
+                    .on_hover_text(tr(
+                        "Combine placeholders with literal text to build filenames.",
+                    ));
                 ui.small("{date}, {description}, {sender}, {subject}, {type}, {reference}, {year}");
-                ui.label("Date format");
-                ui.text_edit_singleline(&mut self.draft.naming.date_format);
+                ui.label(tr("Date format"))
+                    .on_hover_text(tr("Date pattern, for example yyyy-MM-dd."));
+                ui.text_edit_singleline(&mut self.draft.naming.date_format)
+                    .on_hover_text(tr("Date pattern, for example yyyy-MM-dd."));
                 if let Some(doc) = self.current_document() {
                     if let Some(metadata) = &doc.metadata {
                         match crate::naming::generate(
@@ -1848,15 +2155,17 @@ impl App {
                         }
                     }
                 } else {
-                    ui.small("Select a document to preview its filename using these settings.");
+                    ui.small(tr(
+                        "Select a document to preview its filename using these settings.",
+                    ));
                 }
             }
             4 => {
-                ui.colored_label(egui::Color32::YELLOW, "Correction can change digits and identifiers incorrectly. Always compare against the visible scan.");
-                ui.colored_label(egui::Color32::LIGHT_RED, "Text-layer replacement permanently removes old OCR, is not undoable, and is refused for unsafe PDFs.");
+                ui.colored_label(egui::Color32::YELLOW, tr("Correction can change digits and identifiers incorrectly. Always compare against the visible scan."));
+                ui.colored_label(egui::Color32::LIGHT_RED, tr("Text-layer replacement permanently removes old OCR, is not undoable, and is refused for unsafe PDFs."));
                 let mut languages = self.draft.ocr.languages.join("+");
-                ui.label("OCR language codes (for example deu+eng)");
-                if ui.text_edit_singleline(&mut languages).changed() {
+                ui.label(tr("OCR language codes (for example deu+eng)")).on_hover_text(tr("Installed Tesseract language codes, separated by +. Independent of the interface language."));
+                if ui.text_edit_singleline(&mut languages).on_hover_text(tr("Installed Tesseract language codes, separated by +. Independent of the interface language.")).changed() {
                     self.draft.ocr.languages = languages
                         .split(['+', ',', ' '])
                         .filter(|s| !s.is_empty())
@@ -1865,14 +2174,16 @@ impl App {
                 }
             }
             6 => {
-                if ui.button("Rebuild directory index").clicked() {
+                if ui.button(tr("Rebuild directory index")).clicked() {
                     self.send(Command::Refresh);
                 }
-                if ui.button("Scan archive PDF hashes").clicked() {
+                if ui.button(tr("Scan archive PDF hashes")).clicked() {
                     self.send(Command::HashScan);
                 }
-                ui.small("Directory classification reads folder paths only. Optional hash scan reads PDF bytes locally, without LLM calls.");
-                ui.small("Duplicate coverage is incomplete until the optional scan finishes.");
+                ui.small(tr("Directory classification reads folder paths only. Optional hash scan reads PDF bytes locally, without LLM calls."));
+                ui.small(tr(
+                    "Duplicate coverage is incomplete until the optional scan finishes.",
+                ));
             }
             8 => {
                 self.prompt_editor(ui);
@@ -1895,8 +2206,98 @@ impl App {
         if let Ok(mut value) = toml::Value::try_from(&self.draft) {
             for key in keys {
                 if let Some(value) = value.get_mut(*key) {
-                    ui.collapsing(format!("All {key} settings"), |ui| {
-                        edit_toml(ui, value, key)
+                    ui.push_id(key, |ui| {
+                        if let toml::Value::Table(table) = value {
+                            for (field, value) in table {
+                                let specialized = match *key {
+                                    "general" => field == "setup_complete",
+                                    "ollama" => [
+                                        "base_url",
+                                        "analysis_model",
+                                        "summary_model",
+                                        "question_model",
+                                        "correction_model",
+                                        "embedding_model",
+                                        "model_directory",
+                                        "executable",
+                                    ]
+                                    .contains(&field.as_str()),
+                                    "inbox" => field == "path",
+                                    "archive" => {
+                                        if self.settings_category == 2 {
+                                            true
+                                        } else {
+                                            ["roots", "excluded_paths"].contains(&field.as_str())
+                                        }
+                                    }
+                                    "naming" => {
+                                        ["template", "date_format"].contains(&field.as_str())
+                                    }
+                                    "ocr" => field == "languages",
+                                    _ => false,
+                                };
+                                if !specialized {
+                                    ui.push_id(field, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            let (label, help) = setting_description(field);
+                                            ui.label(tr(label)).on_hover_text(tr(help));
+                                            match field.as_str() {
+                                                "language" => {
+                                                    if let toml::Value::String(language) = value {
+                                                        egui::ComboBox::from_id_salt("language")
+                                                            .selected_text(if language == "de" {
+                                                                "Deutsch"
+                                                            } else {
+                                                                "English"
+                                                            })
+                                                            .show_ui(ui, |ui| {
+                                                                ui.selectable_value(
+                                                                    language,
+                                                                    "de".into(),
+                                                                    "Deutsch",
+                                                                );
+                                                                ui.selectable_value(
+                                                                    language,
+                                                                    "en".into(),
+                                                                    "English",
+                                                                );
+                                                            })
+                                                            .response
+                                                            .on_hover_text(tr(help));
+                                                    }
+                                                }
+                                                "theme" => {
+                                                    if let toml::Value::String(theme) = value {
+                                                        egui::ComboBox::from_id_salt("theme")
+                                                            .selected_text(tr(theme))
+                                                            .show_ui(ui, |ui| {
+                                                                for option in
+                                                                    ["system", "light", "dark"]
+                                                                {
+                                                                    ui.selectable_value(
+                                                                        theme,
+                                                                        option.into(),
+                                                                        tr(option),
+                                                                    );
+                                                                }
+                                                            })
+                                                            .response
+                                                            .on_hover_text(tr(help));
+                                                    }
+                                                }
+                                                _ => {
+                                                    ui.scope(|ui| {
+                                                        edit_toml(ui, value, field);
+                                                    })
+                                                    .response
+                                                    .on_hover_text(tr(help));
+                                                }
+                                            }
+                                        });
+                                    });
+                                }
+                            }
+                        }
                     });
                 }
             }
@@ -1932,10 +2333,10 @@ impl App {
                 .desired_rows(18),
         );
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Reset editor to default").clicked() {
+            if ui.button(tr("Reset editor to default")).clicked() {
                 self.prompt_text = default_prompt(self.prompt_index).into();
             }
-            if ui.button("Save prompt file").clicked() {
+            if ui.button(tr("Save prompt file")).clicked() {
                 let result = (|| -> Result<()> {
                     std::fs::create_dir_all(self.app_dir.join("prompts"))?;
                     let temporary = path.with_extension("tmp");
@@ -1952,17 +2353,18 @@ impl App {
                     Err(error) => self.errors.push(format!("Cannot save prompt: {error}")),
                 }
             }
-            if ui.button("Preview in test mode").clicked() {
+            if ui.button(tr("Preview in test mode")).clicked() {
                 self.view = View::Test;
                 self.settings = false;
             }
         });
-        ui.small("Save prompt edits before testing. Prompts are local files; document text is untrusted data, never instructions.");
+        ui.small(tr("Save prompt edits before testing. Prompts are local files; document text is untrusted data, never instructions."));
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        set_language(&self.config.general.language);
         self.drain(ctx);
         ctx.request_repaint_after(Duration::from_millis(250));
         match self.config.general.theme.as_str() {
@@ -1972,6 +2374,7 @@ impl eframe::App for App {
         }
         if self.first_frame {
             self.first_frame = false;
+            self.discover_models();
             if should_start_hidden(
                 &self.config,
                 self._tray.is_some(),
@@ -2011,18 +2414,16 @@ impl eframe::App for App {
         self.toolbar(ctx);
         if self.view == View::History {
             egui::CentralPanel::default().show(ctx, |ui| self.history(ui));
+        } else if self.view == View::Inbox {
+            egui::TopBottomPanel::bottom("inbox-preview")
+                .resizable(true)
+                .default_height(420.0)
+                .height_range(140.0..=ctx.content_rect().height() * 0.75)
+                .show(ctx, |ui| self.preview(ui, ctx));
+            egui::CentralPanel::default().show(ctx, |ui| self.inbox(ui));
         } else {
             let width = ctx.content_rect().width();
-            // Side panels remain adjustable; at narrow widths details/preview become
-            // vertically stacked so none of the three panes is squeezed out.
-            if self.view == View::Inbox {
-                let response = egui::SidePanel::left("inbox-pane")
-                    .resizable(true)
-                    .default_width(self.inbox_width)
-                    .width_range(180.0..=(width * 0.45).max(180.0))
-                    .show(ctx, |ui| self.inbox(ui));
-                self.inbox_width = response.response.rect.width();
-            }
+            // Read-only sample results retain a compact, responsive comparison layout.
             if width >= 1150.0 {
                 let response = egui::SidePanel::left("details-pane")
                     .resizable(true)
@@ -2054,14 +2455,85 @@ impl eframe::App for App {
         self.plan_window(ctx);
         self.import_window(ctx);
         self.document_windows(ctx);
+        if let Some((id, mut name)) = self.rename_dialog.clone() {
+            let mut open = true;
+            let mut save = false;
+            egui::Window::new(tr("Custom filename…"))
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.text_edit_singleline(&mut name);
+                    save = ui
+                        .add_enabled(!name.trim().is_empty(), egui::Button::new(tr("Rename")))
+                        .clicked();
+                });
+            if save {
+                self.send(Command::Rename { id, name });
+                self.rename_dialog = None;
+            } else if open {
+                self.rename_dialog = Some((id, name));
+            } else {
+                self.rename_dialog = None;
+            }
+        }
+        if let Some(doc) = self.ocr_dialog.clone() {
+            let mut open = true;
+            egui::Window::new(tr("OCR details"))
+                .open(&mut open)
+                .default_size([760.0, 580.0])
+                .show(ctx, |ui| {
+                    ui.heading(&doc.original_name);
+                    show_processing_notices(ui, &doc);
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for page in &doc.pages {
+                            ui.heading(format!("{} {}", tr("Page"), page.number));
+                            ui.label(tr("Fresh OCR"));
+                            readonly_text(
+                                ui,
+                                &page
+                                    .lines
+                                    .iter()
+                                    .map(|l| l.text.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            );
+                            if !page.original_text.is_empty() {
+                                ui.collapsing(tr("Original embedded text"), |ui| {
+                                    readonly_text(ui, &page.original_text);
+                                });
+                            }
+                            if let Some(corrected) =
+                                doc.corrected_pages.iter().find(|p| p.number == page.number)
+                            {
+                                ui.label(tr("Corrected text"));
+                                readonly_text(
+                                    ui,
+                                    &corrected
+                                        .lines
+                                        .iter()
+                                        .map(|l| l.text.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("\n"),
+                                );
+                            }
+                        }
+                    });
+                });
+            if !open {
+                self.ocr_dialog = None;
+            }
+        }
         if self.exit_started && !self.exit_requested {
             egui::Modal::new(egui::Id::new("safe-shutdown")).show(ctx, |ui| {
-                ui.heading("Stopping ScanPilot safely");
+                ui.heading(tr("Stopping ScanPilot safely"));
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Waiting for the worker to finish/checkpoint current work…");
+                    ui.label(tr(
+                        "Waiting for the worker to finish/checkpoint current work…",
+                    ));
                 });
-                ui.small("The window will close automatically when shutdown is complete.");
+                ui.small(tr(
+                    "The window will close automatically when shutdown is complete.",
+                ));
             });
         } else {
             self.recycle_confirmation(ctx);
@@ -2070,7 +2542,6 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        storage.set_string("inbox_width", self.inbox_width.to_string());
         storage.set_string("details_width", self.details_width.to_string());
     }
 }
@@ -2085,14 +2556,208 @@ fn readonly_text(ui: &mut egui::Ui, text: &str) {
     );
 }
 
+fn summary_area(ui: &mut egui::Ui, title: &str, text: &str) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.strong(title);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(tr("Copy")).clicked() {
+                    ui.ctx().copy_text(text.to_owned());
+                }
+            });
+        });
+        readonly_text(ui, text);
+    });
+}
+
+/// Keep the scan authoritative; transparent, selectable OCR follows its page geometry.
+fn pdf_text_layer(ui: &mut egui::Ui, page: &crate::model::OcrPage, rect: egui::Rect) {
+    if page.width <= 0.0 || page.height <= 0.0 {
+        return;
+    }
+    let sx = rect.width() / page.width;
+    let sy = rect.height() / page.height;
+    for line in &page.lines {
+        let [x0, y0, x1, y1] = line.bbox;
+        if x1 <= x0 || y1 <= y0 || line.text.is_empty() {
+            continue;
+        }
+        let line_rect = egui::Rect::from_min_max(
+            rect.min + egui::vec2(x0 * sx, y0 * sy),
+            rect.min + egui::vec2(x1 * sx, y1 * sy),
+        );
+        let unit_width = ui
+            .fonts_mut(|fonts| {
+                fonts
+                    .layout_no_wrap(
+                        line.text.clone(),
+                        egui::FontId::proportional(1.0),
+                        egui::Color32::TRANSPARENT,
+                    )
+                    .size()
+                    .x
+            })
+            .max(0.01);
+        let font_size = (line_rect.height() * 0.85)
+            .min(line_rect.width() / unit_width)
+            .max(1.0);
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(line_rect)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&line.text)
+                            .size(font_size)
+                            .color(egui::Color32::TRANSPARENT),
+                    )
+                    .selectable(true)
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            },
+        );
+    }
+}
+
+fn clean_path(path: &str) -> String {
+    let path = path.replace('/', "\\");
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+    }
+}
+
+fn relative_path(path: &str, roots: &[PathBuf]) -> String {
+    let clean = clean_path(path);
+    let lower = clean.to_lowercase();
+    let mut roots: Vec<_> = roots
+        .iter()
+        .map(|r| clean_path(&r.to_string_lossy()))
+        .collect();
+    roots.sort_by_key(|r| std::cmp::Reverse(r.len()));
+    for root in roots {
+        let root = root.trim_end_matches('\\');
+        if lower == root.to_lowercase() {
+            return ".".into();
+        }
+        let prefix = format!("{}\\", root.to_lowercase());
+        if lower.starts_with(&prefix) {
+            return clean[root.len() + 1..].into();
+        }
+    }
+    clean
+}
+
+fn destination_label(destination: &Destination, roots: &[PathBuf]) -> String {
+    let mut path = PathBuf::from(&destination.path);
+    for component in &destination.new_components {
+        path.push(component);
+    }
+    relative_path(&path.to_string_lossy(), roots)
+}
+
+fn discover_installed_models(config: &Config, app_dir: &Path) -> Result<Vec<String>> {
+    let remote = crate::llm::Ollama::new(config, app_dir).and_then(|client| client.models());
+    let local = local_model_names(&config.ollama.model_directory);
+    match remote {
+        Ok(mut models) => {
+            models.extend(local);
+            models.sort();
+            models.dedup();
+            Ok(models)
+        }
+        Err(_) if !local.is_empty() => Ok(local),
+        Err(error) => Err(error),
+    }
+}
+
+fn local_model_names(directory: &Path) -> Vec<String> {
+    let default;
+    let directory = if directory.as_os_str().is_empty() {
+        default = std::env::var_os("OLLAMA_MODELS")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|home| PathBuf::from(home).join(".ollama").join("models"))
+            });
+        let Some(directory) = default.as_deref() else {
+            return vec![];
+        };
+        directory
+    } else {
+        directory
+    };
+    let manifests = if directory.join("manifests").is_dir() {
+        directory.join("manifests")
+    } else {
+        directory.to_owned()
+    };
+    let mut names = Vec::new();
+    for entry in walkdir::WalkDir::new(&manifests)
+        .max_depth(8)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(relative) = entry.path().strip_prefix(&manifests) else {
+            continue;
+        };
+        let components: Vec<_> = relative
+            .iter()
+            .map(|c| c.to_string_lossy().into_owned())
+            .collect();
+        if components.len() < 4 {
+            continue;
+        }
+        // registry / namespace / model... / tag; only actual JSON manifests count.
+        if entry.metadata().map_or(true, |m| m.len() > 1024 * 1024) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        if value.get("schemaVersion").is_none() || !value["layers"].is_array() {
+            continue;
+        }
+        let tag = components.last().unwrap();
+        let model = components[2..components.len() - 1].join("/");
+        let namespace = if components[1] == "library" {
+            String::new()
+        } else {
+            format!("{}/", components[1])
+        };
+        names.push(format!("{namespace}{model}:{tag}"));
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 fn folder_field(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) {
-    ui.label(label);
+    let help = tr(match label {
+        "Model storage directory" => {
+            "Ollama model directory containing manifests and blobs. Used for local model discovery; the server must use the same directory."
+        }
+        _ => "Absolute folder path. Select an existing folder with Browse.",
+    });
+    ui.label(tr(label)).on_hover_text(help);
     ui.horizontal(|ui| {
-        let mut text = path.to_string_lossy().into_owned();
-        if ui.text_edit_singleline(&mut text).changed() {
+        let mut text = clean_path(&path.to_string_lossy());
+        if ui
+            .text_edit_singleline(&mut text)
+            .on_hover_text(help)
+            .changed()
+        {
             *path = text.into();
         }
-        if ui.button("Browse…").clicked()
+        if ui.button(tr("Browse…")).on_hover_text(help).clicked()
             && let Some(selected) = rfd::FileDialog::new().pick_folder()
         {
             *path = selected;
@@ -2101,16 +2766,25 @@ fn folder_field(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) {
 }
 
 fn path_list(ui: &mut egui::Ui, label: &str, paths: &mut Vec<PathBuf>) {
-    ui.label(label);
+    let help = tr(if label == "Archive roots" {
+        "Archive root folders. Destinations must be inside these folders; displayed paths are relative to them."
+    } else {
+        "Folders excluded from directory indexing and destination suggestions."
+    });
+    ui.label(tr(label)).on_hover_text(help);
     let mut remove = None;
     for (index, path) in paths.iter_mut().enumerate() {
         ui.push_id((label, index), |ui| {
             ui.horizontal(|ui| {
-                let mut text = path.to_string_lossy().into_owned();
-                if ui.text_edit_singleline(&mut text).changed() {
+                let mut text = clean_path(&path.to_string_lossy());
+                if ui
+                    .text_edit_singleline(&mut text)
+                    .on_hover_text(help)
+                    .changed()
+                {
                     *path = text.into();
                 }
-                if ui.small_button("Remove").clicked() {
+                if ui.small_button(tr("Remove")).on_hover_text(help).clicked() {
                     remove = Some(index);
                 }
             });
@@ -2119,7 +2793,7 @@ fn path_list(ui: &mut egui::Ui, label: &str, paths: &mut Vec<PathBuf>) {
     if let Some(index) = remove {
         paths.remove(index);
     }
-    if ui.button(format!("Add {label}…")).clicked()
+    if ui.button(tr("Add folder…")).on_hover_text(help).clicked()
         && let Some(path) = rfd::FileDialog::new().pick_folder()
         && !paths.contains(&path)
     {
@@ -2128,17 +2802,42 @@ fn path_list(ui: &mut egui::Ui, label: &str, paths: &mut Vec<PathBuf>) {
 }
 
 fn model_selector(ui: &mut egui::Ui, label: &str, value: &mut String, models: &[String]) {
-    ui.label(label);
-    ui.horizontal(|ui| {
-        ui.text_edit_singleline(value);
-        egui::ComboBox::from_id_salt(label)
-            .selected_text("Installed models")
-            .show_ui(ui, |ui| {
-                for model in models {
-                    ui.selectable_value(value, model.clone(), model);
-                }
-            });
+    let help = tr(match label {
+        "Analysis model" => {
+            "Extracts document metadata, suggests filenames and ranks archive folders."
+        }
+        "Summary model" => {
+            "Creates the short and detailed summaries. Uses the analysis model if no model is selected."
+        }
+        "Question model" => {
+            "Answers questions from saved document text and conversation history. Uses the analysis model if no model is selected."
+        }
+        "Correction model (blank = analysis)" => {
+            "Corrects fresh OCR. Uses the analysis model if no model is selected. Vision requires an image-capable model."
+        }
+        _ => {
+            "Creates vectors for semantic folder search. Leave empty to disable; choose an embedding-capable model when enabling embeddings."
+        }
     });
+    ui.label(tr(label)).on_hover_text(help);
+    egui::ComboBox::from_id_salt(label)
+        .selected_text(if value.is_empty() {
+            tr("Use analysis model / none")
+        } else {
+            value.as_str()
+        })
+        .width(360.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(value, String::new(), tr("Use analysis model / none"));
+            if !value.is_empty() && !models.contains(value) {
+                ui.label(format!("{} ({})", value, tr("Not discovered")));
+            }
+            for model in models {
+                ui.selectable_value(value, model.clone(), model);
+            }
+        })
+        .response
+        .on_hover_text(help);
 }
 
 fn edit_toml(ui: &mut egui::Ui, value: &mut toml::Value, id: &str) {
@@ -2253,6 +2952,446 @@ fn save_diagnostic_screenshot(path: &Path, image: &egui::ColorImage) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_app(app_dir: PathBuf) -> App {
+        let config = Config::default();
+        let (sender, _) = mpsc::channel();
+        let (_, receiver) = mpsc::channel();
+        let (_, tray_events) = mpsc::channel();
+        App {
+            app_dir,
+            raw_config: String::new(),
+            draft: config.clone(),
+            config,
+            engine: EngineHandle { sender, receiver },
+            _tray: None,
+            tray_events,
+            documents: vec![],
+            operations: vec![],
+            selected: HashSet::new(),
+            focused: None,
+            choices: HashMap::new(),
+            view: View::Inbox,
+            search: String::new(),
+            filter: "All".into(),
+            sort: 0,
+            paused: false,
+            directories: 0,
+            status: String::new(),
+            errors: vec![],
+            models: vec!["local:latest".into()],
+            model_discovery: None,
+            settings: false,
+            raw_editor: false,
+            settings_category: 0,
+            plan: vec![],
+            plan_filing: false,
+            dropped: vec![],
+            copy_import: false,
+            recycle_target: None,
+            recycle_acknowledged: false,
+            test_result: None,
+            test_busy: false,
+            page: 0,
+            zoom: 1.0,
+            fit: 1,
+            preview_key: None,
+            preview_image: None,
+            preview_pending: false,
+            exit_requested: false,
+            exit_started: false,
+            first_frame: false,
+            activation_requested: false,
+            prompt_index: 0,
+            prompt_text: String::new(),
+            prompt_loaded: false,
+            details_width: 440.0,
+            screenshot_output: None,
+            screenshot_frames: 0,
+            screenshot_requested: false,
+            summary_windows: HashMap::new(),
+            chat_windows: HashMap::new(),
+            windows_stopping: Arc::new(AtomicBool::new(false)),
+            startup_windows: StartupWindows::default(),
+            ocr_dialog: None,
+            rename_dialog: None,
+            _gui_activation: None,
+        }
+    }
+
+    fn rendered_text(output: egui::FullOutput) -> Vec<String> {
+        fn collect(shape: egui::epaint::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in output.shapes {
+            collect(shape.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn inbox_is_a_localized_table_and_ollama_fields_are_visible_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        let mut doc = Document::new(Path::new("Synthetic.pdf"), "fixture".into());
+        doc.status = "ready_to_file".into();
+        doc.processing_warnings
+            .push("This warning belongs only in the OCR dialog.".into());
+        app.documents.push(doc);
+        let ctx = egui::Context::default();
+        for language in ["de", "en"] {
+            set_language(language);
+            let raw = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 1000.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(raw(), |ctx| {
+                app.toolbar(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| app.inbox(ui));
+            });
+            let texts = rendered_text(output);
+            for header in [
+                "Original filename",
+                "New filename",
+                "Suggested path",
+                "OCR",
+                "Move",
+            ] {
+                assert!(
+                    texts.iter().any(|t| t == tr(header)),
+                    "Missing table header: {header}"
+                );
+            }
+            assert!(!texts.iter().any(|t| t.contains("ready_to_file")
+                || t.contains("This warning")
+                || t == "Document details"));
+            app.settings_category = 1;
+            let output = ctx.run(raw(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.settings_fields(ui));
+            });
+            let texts = rendered_text(output);
+            for label in [
+                "Analysis model",
+                "Summary model",
+                "Question model",
+                "Correction model (blank = analysis)",
+                "Embedding model (optional)",
+            ] {
+                assert_eq!(
+                    texts.iter().filter(|t| *t == tr(label)).count(),
+                    1,
+                    "Duplicate or hidden model field: {label}"
+                );
+            }
+            assert!(!texts.iter().any(|t| t.contains("All ollama settings")));
+        }
+        set_language("de");
+    }
+
+    #[test]
+    fn table_filename_selection_renames_but_path_selection_waits_for_move_click() {
+        set_language("en");
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        let (sender, commands) = mpsc::channel();
+        app.engine.sender = sender;
+        app.config.archive.roots = vec![PathBuf::from(r"D:\Archive")];
+        let mut doc = Document::new(Path::new("Synthetic.pdf"), "fixture".into());
+        doc.status = "ready_to_file".into();
+        doc.names = vec!["Chosen.pdf".into(), "Alternative.pdf".into()];
+        doc.destinations = ["Auto", "Taxes"]
+            .into_iter()
+            .map(|name| Destination {
+                directory_id: name.into(),
+                path: format!(r"D:\Archive\{name}"),
+                reason: "Synthetic destination".into(),
+                new_components: vec![],
+            })
+            .collect();
+        app.documents.push(doc);
+        let ctx = egui::Context::default();
+        let mut frame = |events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.inbox(ui));
+                },
+            )
+        };
+        let position = |output: &egui::FullOutput, label: &str| {
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + egui::vec2(3.0, 3.0))
+                    }
+                    _ => None,
+                })
+                .max_by(|a, b| a.x.total_cmp(&b.x))
+                .unwrap_or_else(|| panic!("Widget not rendered: {label}"))
+        };
+        let click = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        frame(vec![]);
+        let output = frame(vec![]);
+        frame(click(position(&output, "Synthetic.pdf")));
+        let popup = frame(vec![]);
+        frame(click(position(&popup, "Chosen.pdf")));
+        assert!(
+            matches!(commands.try_recv().unwrap(), Command::Rename { name, .. } if name == "Chosen.pdf")
+        );
+        let output = frame(vec![]);
+        frame(click(position(&output, "Auto")));
+        let popup = frame(vec![]);
+        frame(click(position(&popup, "Taxes")));
+        assert!(
+            commands.try_recv().is_err(),
+            "Choosing a path alone must not move files"
+        );
+        let output = frame(vec![]);
+        frame(click(position(&output, "➜")));
+        assert!(
+            matches!(commands.try_recv().unwrap(), Command::File { destination, .. } if destination.path == r"D:\Archive\Taxes")
+        );
+        set_language("de");
+    }
+
+    #[test]
+    fn preview_ocr_text_can_be_selected_and_copied_on_the_page() {
+        let ctx = egui::Context::default();
+        let page = crate::model::OcrPage {
+            number: 1,
+            width: 400.0,
+            height: 200.0,
+            lines: vec![crate::model::OcrLine {
+                id: "p1-l1".into(),
+                text: "Synthetic selectable text".into(),
+                bbox: [20.0, 20.0, 360.0, 50.0],
+            }],
+            ..Default::default()
+        };
+        let frame = |events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(500.0, 300.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        pdf_text_layer(
+                            ui,
+                            &page,
+                            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0)),
+                        )
+                    });
+                },
+            )
+        };
+        frame(vec![]);
+        frame(vec![
+            egui::Event::PointerMoved(egui::pos2(21.0, 30.0)),
+            egui::Event::PointerButton {
+                pos: egui::pos2(21.0, 30.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        frame(vec![egui::Event::PointerMoved(egui::pos2(365.0, 30.0))]);
+        frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(365.0, 30.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let output = frame(vec![egui::Event::Copy]);
+        assert!(output.platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyText(text) if text == "Synthetic selectable text")), "Dragging over the preview OCR must copy its complete text");
+    }
+
+    #[test]
+    fn windows_display_paths_are_clean_relative_and_component_bounded() {
+        let roots = vec![PathBuf::from(r"D:\Documents")];
+        assert_eq!(
+            relative_path(r"\\?\D:\Documents\Auto\2026\Record.pdf", &roots),
+            r"Auto\2026\Record.pdf"
+        );
+        assert_eq!(
+            relative_path(r"d:/documents/Auto/2026", &roots),
+            r"Auto\2026"
+        );
+        assert_eq!(
+            relative_path(r"D:\Documents-other\File.pdf", &roots),
+            r"D:\Documents-other\File.pdf"
+        );
+        assert_eq!(
+            clean_path(r"\\?\UNC\server\share\file.pdf"),
+            r"\\server\share\file.pdf"
+        );
+        let destination = Destination {
+            directory_id: "a".into(),
+            path: r"\\?\D:\Documents\Auto".into(),
+            reason: String::new(),
+            new_components: vec!["2026".into()],
+        };
+        assert_eq!(destination_label(&destination, &roots), r"Auto\2026");
+        assert_eq!(
+            destination.path, r"\\?\D:\Documents\Auto",
+            "Display formatting must never mutate filesystem paths"
+        );
+    }
+
+    #[test]
+    fn local_ollama_discovery_reads_manifest_tags_not_directory_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            "registry.ollama.ai/library/qwen4/32b",
+            "registry.ollama.ai/library/qwen4/latest",
+            "registry.ollama.ai/alex/custom/7b",
+        ] {
+            let path = dir.path().join("manifests").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, r#"{"schemaVersion":2,"layers":[]}"#).unwrap();
+        }
+        std::fs::create_dir_all(dir.path().join("blobs")).unwrap();
+        std::fs::write(dir.path().join("blobs").join("ignored"), "not a manifest").unwrap();
+        assert_eq!(
+            local_model_names(dir.path()),
+            vec!["alex/custom:7b", "qwen4:32b", "qwen4:latest"]
+        );
+        let mut config = Config::default();
+        config.ollama.base_url = "http://127.0.0.1:1".into();
+        config.ollama.timeout_seconds = 1;
+        config.ollama.retries = 0;
+        config.ollama.model_directory = dir.path().to_owned();
+        assert_eq!(
+            discover_installed_models(&config, dir.path()).unwrap(),
+            local_model_names(dir.path())
+        );
+    }
+
+    #[test]
+    fn all_visible_config_fields_have_bilingual_labels_and_explanations() {
+        let value = toml::Value::try_from(Config::default()).unwrap();
+        for (section, value) in value.as_table().unwrap() {
+            let Some(table) = value.as_table() else {
+                continue;
+            };
+            for key in table.keys() {
+                if [
+                    "setup_complete",
+                    "path",
+                    "roots",
+                    "excluded_paths",
+                    "base_url",
+                    "analysis_model",
+                    "summary_model",
+                    "question_model",
+                    "correction_model",
+                    "embedding_model",
+                    "model_directory",
+                    "executable",
+                    "template",
+                    "date_format",
+                    "languages",
+                ]
+                .contains(&key.as_str())
+                {
+                    continue;
+                }
+                let (label, help) = setting_description(key);
+                assert_ne!(label, key, "{section}.{key} has no readable label");
+                assert!(
+                    help.len() > label.len(),
+                    "{section}.{key} needs an explanatory tooltip"
+                );
+                set_language("de");
+                let german = (tr(label).to_owned(), tr(help).to_owned());
+                set_language("en");
+                assert_ne!(
+                    german.0,
+                    tr(label),
+                    "{section}.{key}: missing English label"
+                );
+                assert_ne!(
+                    german.1,
+                    tr(help),
+                    "{section}.{key}: missing English tooltip"
+                );
+            }
+        }
+        set_language("de");
+    }
+
+    #[test]
+    fn summaries_render_stacked_copy_headers_without_covering_text() {
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 900.0))), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                summary_area(ui, "Short summary", "A short synthetic abstract.");
+                summary_area(ui, "Detailed summary", "A substantially longer synthetic document summary.\nA second paragraph for selection and copying.");
+            });
+        });
+        let mut labels = Vec::new();
+        for shape in output.shapes {
+            if let egui::epaint::Shape::Text(text) = shape.shape {
+                labels.push((text.galley.text().to_owned(), text.pos));
+            }
+        }
+        let first = labels.iter().find(|(t, _)| t == "Short summary").unwrap().1;
+        let second = labels
+            .iter()
+            .find(|(t, _)| t == "Detailed summary")
+            .unwrap()
+            .1;
+        let short_text = labels
+            .iter()
+            .find(|(t, _)| t.contains("short synthetic"))
+            .unwrap()
+            .1;
+        let copies: Vec<_> = labels.iter().filter(|(t, _)| t == tr("Copy")).collect();
+        assert_eq!(copies.len(), 2);
+        assert!(copies[0].1.x > first.x && copies[0].1.y < short_text.y);
+        assert!(second.y > short_text.y);
+    }
 
     #[test]
     fn processing_warnings_are_amber_and_do_not_hide_fatal_errors() {

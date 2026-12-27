@@ -15,6 +15,8 @@ pub struct Metadata {
     pub classification_terms: Vec<String>,
     #[serde(default)]
     pub summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detailed_summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

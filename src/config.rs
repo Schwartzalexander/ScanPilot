@@ -23,6 +23,7 @@ pub struct General {
     pub minimize_to_tray: bool,
     pub close_to_tray: bool,
     pub theme: String,
+    pub language: String,
     pub setup_complete: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +51,8 @@ pub struct OllamaConfig {
     pub base_url: String,
     pub analysis_model: String,
     pub correction_model: String,
+    pub summary_model: String,
+    pub question_model: String,
     pub embedding_model: String,
     pub timeout_seconds: u64,
     pub max_concurrent_requests: usize,
@@ -105,6 +108,7 @@ impl Default for General {
             minimize_to_tray: true,
             close_to_tray: true,
             theme: "system".into(),
+            language: "de".into(),
             setup_complete: false,
         }
     }
@@ -143,6 +147,8 @@ impl Default for OllamaConfig {
             base_url: "http://localhost:11434".into(),
             analysis_model: String::new(),
             correction_model: String::new(),
+            summary_model: String::new(),
+            question_model: String::new(),
             embedding_model: String::new(),
             timeout_seconds: 180,
             max_concurrent_requests: 1,
@@ -251,6 +257,9 @@ impl Config {
         if !["system", "light", "dark"].contains(&self.general.theme.as_str()) {
             bail!("Theme must be system, light or dark");
         }
+        if !["de", "en"].contains(&self.general.language.as_str()) {
+            bail!("Language must be de or en");
+        }
         if !self.ollama.temperature.is_finite()
             || !(0.0..=2.0).contains(&self.ollama.temperature)
             || self.ollama.retries > 8
@@ -348,6 +357,19 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn existing_configuration_defaults_new_language_and_job_models() {
+        let config: Config =
+            toml::from_str("[ollama]\nanalysis_model = 'existing:latest'\n").unwrap();
+        assert_eq!(config.general.language, "de");
+        assert!(config.ollama.summary_model.is_empty());
+        assert!(config.ollama.question_model.is_empty());
+        assert_eq!(config.ollama.analysis_model, "existing:latest");
+        config.validate().unwrap();
+        let mut invalid = config;
+        invalid.general.language = "unknown".into();
+        assert!(invalid.validate().is_err());
+    }
     #[test]
     fn roundtrip_and_preserve_corrupt() {
         let dir = tempfile::tempdir().unwrap();

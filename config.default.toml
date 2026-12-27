@@ -6,6 +6,7 @@ start_minimized = true
 minimize_to_tray = true
 close_to_tray = true
 theme = "system"
+language = "de"
 setup_complete = false
 
 [inbox]
@@ -27,6 +28,8 @@ hash_scan_enabled = false
 base_url = "http://localhost:11434"
 analysis_model = ""
 correction_model = ""
+summary_model = ""
+question_model = ""
 embedding_model = ""
 timeout_seconds = 180
 max_concurrent_requests = 1

@@ -55,6 +55,7 @@ pub enum Command {
     },
     DiscoverModels,
     LoadChat(String),
+    GenerateSummary(String),
     AskQuestion {
         id: String,
         question: String,
@@ -85,6 +86,10 @@ pub enum Event {
     Status(String),
     Error(String),
     Models(Vec<String>),
+    SummaryUpdated {
+        id: String,
+        error: Option<String>,
+    },
     TestResult(Document),
     ChatUpdated {
         id: String,
@@ -95,6 +100,7 @@ pub enum Event {
     PreviewReady {
         path: PathBuf,
         page: usize,
+        zoom: f32,
         image: PathBuf,
     },
     Finished,
@@ -144,7 +150,12 @@ pub fn spawn(app_dir: PathBuf, config: Config) -> Result<EngineHandle> {
                 })();
                 match result {
                     Ok(image) => {
-                        let _ = preview_events.send(Event::PreviewReady { path, page, image });
+                        let _ = preview_events.send(Event::PreviewReady {
+                            path,
+                            page,
+                            zoom,
+                            image,
+                        });
                     }
                     Err(e) => {
                         let _ = preview_events.send(Event::Error(format!("Preview: {e:#}")));
@@ -1142,6 +1153,41 @@ impl Worker {
                 let _ = self.events.send(Event::Models(models));
             }
             Command::LoadChat(id) => self.chat_update(&id, false, None)?,
+            Command::GenerateSummary(id) => {
+                let result = (|| -> Result<()> {
+                    let mut document = self.find(&id)?;
+                    if document
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|m| !m.detailed_summary.is_empty())
+                    {
+                        return Ok(());
+                    }
+                    ensure!(
+                        document.metadata.is_some(),
+                        "Analyze the document before creating summaries"
+                    );
+                    let pages = if document.corrected_pages.is_empty() {
+                        &document.pages
+                    } else {
+                        &document.corrected_pages
+                    };
+                    let client = Ollama::new(&self.config, &self.app_dir)?;
+                    let _cancellation = CancellationBridge::new(
+                        self.stopped.clone(),
+                        vec![client.cancellation_handle()],
+                    );
+                    let summary = client.detailed_summary(pages)?;
+                    self.check_cancel()?;
+                    document.metadata.as_mut().unwrap().detailed_summary = summary;
+                    self.store.save(&document)?;
+                    self.snapshot()
+                })();
+                let _ = self.events.send(Event::SummaryUpdated {
+                    id,
+                    error: result.err().map(|e| format!("{e:#}")),
+                });
+            }
             Command::AskQuestion { id, question } => self.ask_question(&id, &question)?,
             Command::Retry(id) => {
                 let mut doc = self.find(&id)?;

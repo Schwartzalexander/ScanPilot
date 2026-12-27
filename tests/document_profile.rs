@@ -104,15 +104,18 @@ fn archived_profile_and_chat_survive_pdf_loss_and_restart_with_full_saved_contex
     config.general.setup_complete = false;
     config.notifications.enabled = false;
     config.ollama.analysis_model = "mock-local".into();
+    config.ollama.summary_model = "summary-local".into();
+    config.ollama.question_model = "question-local".into();
     config.ollama.base_url = format!("http://{}", listener.local_addr()?);
     config.ollama.retries = 0;
     config.ollama.timeout_seconds = 3;
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
     let recorded = requests.clone();
     let server = std::thread::spawn(move || {
-        for answer in [
-            "Die Vertragsnummer lautet TEST-123456 (Seite 1).",
-            "Der Betrag ist 123,45 EUR (Seite 1).",
+        for content in [
+            json!({"answer":"Die Vertragsnummer lautet TEST-123456 (Seite 1)."}),
+            json!({"answer":"Der Betrag ist 123,45 EUR (Seite 1)."}),
+            json!({"summary":"Die ausführliche Zusammenfassung enthält Vertrag TEST-123456 und den Rechnungsbetrag 123,45 EUR.", "short_summary":"Neue Kurzfassung wird beim Nachtragen nicht übernommen."}),
         ] {
             let (mut stream, _) = listener.accept().unwrap();
             stream
@@ -141,8 +144,7 @@ fn archived_profile_and_chat_survive_pdf_loss_and_restart_with_full_saved_contex
                 .unwrap()
                 .push(serde_json::from_slice(&body).unwrap());
             let response =
-                json!({"done":true,"message":{"content":json!({"answer":answer}).to_string()}})
-                    .to_string();
+                json!({"done":true,"message":{"content":content.to_string()}}).to_string();
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",response.len(),response).unwrap();
         }
     });
@@ -192,6 +194,20 @@ fn archived_profile_and_chat_survive_pdf_loss_and_restart_with_full_saved_contex
     let messages = wait_chat(&second, &document.id, 6)?;
     assert!(messages[3].content.contains("[ScanPilot status]"));
     assert!(messages[5].content.contains("123,45"));
+    second
+        .sender
+        .send(Command::GenerateSummary(document.id.clone()))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Event::SummaryUpdated { id, error } = second
+            .receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
+            && id == document.id
+        {
+            assert!(error.is_none(), "{error:?}");
+            break;
+        }
+    }
     stop(second)?;
     server.join().unwrap();
     let requests = requests.lock().unwrap();
@@ -200,6 +216,21 @@ fn archived_profile_and_chat_survive_pdf_loss_and_restart_with_full_saved_contex
     assert!(!first.contains("UNTRUSTED OLD TEXT"));
     let followup = requests[1].to_string();
     assert!(followup.contains("Welche Vertragsnummer") && followup.contains("Und welcher"));
+    assert_eq!(requests[0]["model"], "question-local");
+    assert_eq!(requests[2]["model"], "summary-local");
+    let store = Store::open(&app.join("state.db"))?;
+    let retained = store.document(&document.id)?.unwrap();
+    let metadata = retained.metadata.unwrap();
+    assert_eq!(
+        metadata.summary,
+        document.metadata.as_ref().unwrap().summary
+    );
+    assert!(metadata.detailed_summary.contains("TEST-123456"));
+    assert!(
+        store.operations()?.is_empty(),
+        "Summary backfill must never change files"
+    );
+    assert!(!missing_pdf.exists());
     assert_eq!(
         Store::open(&app.join("state.db"))?
             .chat_messages(&document.id)?

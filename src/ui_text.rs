@@ -1,0 +1,988 @@
+use std::cell::Cell;
+thread_local! { static GERMAN: Cell<bool> = const { Cell::new(true) }; }
+pub fn set_language(language: &str) {
+    GERMAN.set(language == "de");
+}
+pub fn tr(text: &str) -> &str {
+    let pair = match text {
+        "File" => ("Datei", "File"),
+        "Settings" => ("Einstellungen", "Settings"),
+        "Exit" => ("Beenden", "Exit"),
+        "Inbox" => ("Posteingang", "Inbox"),
+        "History" => ("Verlauf", "History"),
+        "Test mode" => ("Testmodus", "Test mode"),
+        "Pause" => ("Pausieren", "Pause"),
+        "Resume" => ("Fortsetzen", "Resume"),
+        "Refresh index" => ("Index aktualisieren", "Refresh index"),
+        "Open inbox folder" => ("Posteingangsordner öffnen", "Open inbox folder"),
+        "Document inbox" => ("Dokumenteneingang", "Document inbox"),
+        "Search name, path, metadata…" => (
+            "Name, Pfad oder Metadaten suchen…",
+            "Search name, path, metadata…",
+        ),
+        "Original filename" => ("Original-Dateiname", "Original filename"),
+        "New filename" => ("Neuer Dateiname", "New filename"),
+        "Suggested path" => ("Vorgeschlagener Pfad", "Suggested path"),
+        "Move" => ("Verschieben", "Move"),
+        "Create folder" => ("Ordner erstellen", "Create folder"),
+        "Explicitly approve creating the suggested folder." => (
+            "Erstellung des vorgeschlagenen neuen Ordners ausdrücklich erlauben.",
+            "Explicitly approve creating the suggested folder.",
+        ),
+        "Move to archive" => ("Ins Archiv verschieben", "Move to archive"),
+        "Select visible" => ("Sichtbare auswählen", "Select visible"),
+        "Clear" => ("Auswahl aufheben", "Clear"),
+        "Batch file…" => ("Auswahl ablegen…", "Batch file…"),
+        "Batch rename…" => ("Auswahl umbenennen…", "Batch rename…"),
+        "All" => ("Alle", "All"),
+        "Newest" => ("Neueste zuerst", "Newest"),
+        "Oldest" => ("Älteste zuerst", "Oldest"),
+        "Filename" => ("Dateiname", "Filename"),
+        "Status" => ("Status", "Status"),
+        "ready_to_file" => ("Ablagebereit", "Ready"),
+        "queued" => ("Warteschlange", "Queued"),
+        "ocr" => ("Texterkennung", "Text recognition"),
+        "correcting" => ("Korrektur", "Correcting"),
+        "analyzing" => ("Analyse", "Analyzing"),
+        "duplicate" => ("Duplikat", "Duplicate"),
+        "failed" => ("Fehlgeschlagen", "Failed"),
+        "retry_pending" => ("Wiederholung geplant", "Retry pending"),
+        "filed" => ("Archiviert", "Archived"),
+        "Pending" => ("Ausstehend", "Pending"),
+        "Fallback" => ("Frische OCR", "Fresh OCR"),
+        "Available" => ("Verfügbar", "Available"),
+        "Show OCR details" => ("OCR-Details anzeigen", "Show OCR details"),
+        "OCR details" => ("OCR-Details", "OCR details"),
+        "Corrected text" => ("Korrigierter Text", "Corrected text"),
+        "Fresh OCR" => ("Frische Texterkennung", "Fresh OCR"),
+        "Short summary" => ("Kurze Zusammenfassung", "Short summary"),
+        "Detailed summary" => ("Ausführliche Zusammenfassung", "Detailed summary"),
+        "Detailed summary is being generated…" => (
+            "Ausführliche Zusammenfassung wird erstellt…",
+            "Detailed summary is being generated…",
+        ),
+        "Copy" | "Kopieren" => ("Kopieren", "Copy"),
+        "Zusammenfassung anzeigen" => ("Zusammenfassungen anzeigen", "Show summaries"),
+        "Fragen stellen" => ("Fragen stellen", "Ask questions"),
+        "Werte kopieren" => ("Werte kopieren", "Copy values"),
+        "Email" => ("E-Mail", "Email"),
+        "Phone numbers" => ("Telefonnummern", "Phone numbers"),
+        "Addresses" => ("Adressen", "Addresses"),
+        "Codes" => ("Codes", "Codes"),
+        "No saved values" | "Keine gespeicherten Werte vorhanden" => {
+            ("Keine gespeicherten Werte vorhanden", "No saved values")
+        }
+        "Open PDF" => ("PDF öffnen", "Open PDF"),
+        "Open containing folder" => ("Enthaltenden Ordner öffnen", "Open containing folder"),
+        "Choose custom path…" => ("Eigenen Pfad wählen…", "Choose custom path…"),
+        "Choose a folder…" => ("Ordner auswählen…", "Choose a folder…"),
+        "Open destination" => ("Zielordner öffnen", "Open destination"),
+        "Structured metadata" => ("Strukturierte Metadaten", "Structured metadata"),
+        "Retry" => ("Erneut versuchen", "Retry"),
+        "Retry OCR correction" => ("OCR-Korrektur wiederholen", "Retry OCR correction"),
+        "Continue with fresh OCR" => ("Mit frischer OCR fortfahren", "Continue with fresh OCR"),
+        "Duplicate matches" => ("Gefundene Duplikate", "Duplicate matches"),
+        "Move duplicate to Recycle Bin…" => (
+            "Duplikat in den Papierkorb verschieben…",
+            "Move duplicate to Recycle Bin…",
+        ),
+        "PDF preview" => ("PDF-Vorschau", "PDF preview"),
+        "No document selected." => ("Kein Dokument ausgewählt.", "No document selected."),
+        "Previous" => ("Zurück", "Previous"),
+        "Next" => ("Weiter", "Next"),
+        "Page" => ("Seite", "Page"),
+        "Actual" => ("Originalgröße", "Actual"),
+        "Fit width" => ("Seitenbreite", "Fit width"),
+        "Fit page" => ("Ganze Seite", "Fit page"),
+        "Rendering page…" => ("Seite wird gerendert…", "Rendering page…"),
+        "General" => ("Allgemein", "General"),
+        "Directories" => ("Ordner", "Directories"),
+        "Naming" => ("Dateinamen", "Naming"),
+        "OCR & Text Processing" => ("OCR und Textverarbeitung", "OCR & Text Processing"),
+        "Notifications" => ("Benachrichtigungen", "Notifications"),
+        "Indexing" => ("Indizierung", "Indexing"),
+        "Advanced" => ("Erweitert", "Advanced"),
+        "Prompts" => ("KI-Anweisungen", "Prompts"),
+        "Categorized settings" => ("Einstellungskategorien", "Categorized settings"),
+        "Full TOML editor" => ("TOML-Editor", "Full TOML editor"),
+        "Validate and save" => ("Prüfen und speichern", "Validate and save"),
+        "Validate and complete setup" => (
+            "Prüfen und Einrichtung abschließen",
+            "Validate and complete setup",
+        ),
+        "Cancel" => ("Abbrechen", "Cancel"),
+        "Test draft with sample PDF…" => (
+            "Entwurf mit Beispiel-PDF testen…",
+            "Test draft with sample PDF…",
+        ),
+        "Analysis model" => ("Modell für Analyse und Ablage", "Analysis model"),
+        "Summary model" => ("Modell für Zusammenfassungen", "Summary model"),
+        "Question model" => ("Modell für Fragen", "Question model"),
+        "Correction model (blank = analysis)" => ("Modell für OCR-Korrektur", "Correction model"),
+        "Embedding model (optional)" => (
+            "Modell für Embeddings (optional)",
+            "Embedding model (optional)",
+        ),
+        "Use analysis model / none" => (
+            "Analysemodell verwenden / keines",
+            "Use analysis model / none",
+        ),
+        "Not discovered" => ("Nicht erkannt", "Not discovered"),
+        "Select an installed model for this job. Empty selections use the analysis model, except embeddings." => {
+            (
+                "Installiertes Modell für diese Aufgabe. Ohne Auswahl wird das Analysemodell verwendet; Embeddings bleiben deaktiviert.",
+                "Select an installed model for this job. Empty selections use the analysis model, except embeddings.",
+            )
+        }
+        "Test connection / discover models" => (
+            "Verbindung prüfen und Modelle laden",
+            "Test connection / discover models",
+        ),
+        "Ollama base URL" => ("Ollama-Serveradresse", "Ollama base URL"),
+        "Model storage directory" => ("Modellordner", "Model storage directory"),
+        "Ollama executable" => ("Ollama-Programm", "Ollama executable"),
+        "Choose executable…" => ("Programm auswählen…", "Choose executable…"),
+        "Scan inbox" => ("Scan-Posteingang", "Scan inbox"),
+        "Archive roots" => ("Archiv-Stammordner", "Archive roots"),
+        "Excluded folders" => ("Ausgeschlossene Ordner", "Excluded folders"),
+        "Browse…" => ("Durchsuchen…", "Browse…"),
+        "Remove" => ("Entfernen", "Remove"),
+        "Add folder…" => ("Ordner hinzufügen…", "Add folder…"),
+        "Filename template" => ("Dateinamenvorlage", "Filename template"),
+        "Date format" => ("Datumsformat", "Date format"),
+        "OCR language codes (for example deu+eng)" => (
+            "OCR-Sprachen (z. B. deu+eng)",
+            "OCR language codes (for example deu+eng)",
+        ),
+        "Rebuild directory index" => ("Ordnerindex neu aufbauen", "Rebuild directory index"),
+        "Scan archive PDF hashes" => (
+            "Archiv auf identische PDFs prüfen",
+            "Scan archive PDF hashes",
+        ),
+        "system" => ("System", "System"),
+        "light" => ("Hell", "Light"),
+        "dark" => ("Dunkel", "Dark"),
+        "Operation history" => ("Verlauf", "Operation history"),
+        "Saved documents" => ("Gespeicherte Dokumente", "Saved documents"),
+        "Operations" => ("Dateivorgänge", "Operations"),
+        "Review document" => ("Dokument anzeigen", "Review document"),
+        "Filter history…" => ("Verlauf filtern…", "Filter history…"),
+        "Undo" => ("Rückgängig", "Undo"),
+        "Recover to…" => ("Wiederherstellen nach…", "Recover to…"),
+        "Monitoring active" => ("Überwachung aktiv", "Monitoring active"),
+        "Monitoring paused" => ("Überwachung pausiert", "Monitoring paused"),
+        "Setup required — monitoring disabled" => (
+            "Einrichtung erforderlich – Überwachung deaktiviert",
+            "Setup required — monitoring disabled",
+        ),
+        "documents" => ("Dokumente", "documents"),
+        "ready" => ("ablagebereit", "ready"),
+        "directories" => ("Ordner", "directories"),
+        "Dismiss" => ("Schließen", "Dismiss"),
+        "Zusammenfassungen" => ("Zusammenfassungen", "Summaries"),
+        "Wird geladen / beantwortet…" => ("Wird geladen / beantwortet…", "Loading / answering…"),
+        "Frage zum Dokument…" => ("Frage zum Dokument…", "Question about this document…"),
+        "Senden" => ("Senden", "Send"),
+        "Sie" => ("Sie", "You"),
+        "Assistent" => ("Assistent", "Assistant"),
+        "Anwendung wird beendet – keine weiteren Fragen möglich." => (
+            "Anwendung wird beendet – keine weiteren Fragen möglich.",
+            "Application is closing — no further questions can be sent.",
+        ),
+        "Antworten verwenden gespeicherte OCR und Zusammenfassung, auch ohne PDF. Bei langen Dokumenten können relevante Auszüge statt des gesamten Texts verwendet werden." => {
+            (
+                "Antworten verwenden gespeicherte OCR und Zusammenfassung, auch ohne PDF. Bei langen Dokumenten können relevante Auszüge statt des gesamten Texts verwendet werden.",
+                "Answers use saved OCR and summaries, even without the PDF. For long documents, relevant excerpts may be used instead of the full text.",
+            )
+        }
+        "Der Verlauf wird gespeichert; Antworten können Fehler enthalten." => (
+            "Der Verlauf wird gespeichert; Antworten können Fehler enthalten.",
+            "Conversation history is saved; answers may contain errors.",
+        ),
+        "Ressourcengrenze: maximal 1000 gespeicherte Werte je Dokument." => (
+            "Ressourcengrenze: maximal 1000 gespeicherte Werte je Dokument.",
+            "Resource limit: at most 1,000 saved values per document.",
+        ),
+        "Keine gespeicherte Zusammenfassung vorhanden." => (
+            "Keine gespeicherte Zusammenfassung vorhanden.",
+            "No saved summary available.",
+        ),
+        "Welcome to ScanPilot — setup required" => (
+            "Willkommen bei ScanPilot – Einrichtung erforderlich",
+            "Welcome to ScanPilot — setup required",
+        ),
+        "Monitoring is gated until setup is completed. Choose an inbox, archive roots and an installed Ollama model." => {
+            (
+                "Die Überwachung beginnt erst nach der Einrichtung. Bitte Posteingang, Archiv-Stammordner und ein installiertes Ollama-Modell auswählen.",
+                "Monitoring is gated until setup is completed. Choose an inbox, archive roots and an installed Ollama model.",
+            )
+        }
+        "Settings apply to future jobs. Existing jobs retain their safe stage boundaries." => (
+            "Einstellungen gelten für künftige Aufgaben. Laufende Aufgaben werden nur an sicheren Abschnittsgrenzen umgestellt.",
+            "Settings apply to future jobs. Existing jobs retain their safe stage boundaries.",
+        ),
+        "Tests the draft URL without enabling inbox processing." => (
+            "Prüft die eingegebene Adresse, ohne die Verarbeitung zu aktivieren.",
+            "Tests the draft URL without enabling inbox processing.",
+        ),
+        "Local or private LAN Ollama server, including port. No cloud endpoints." => (
+            "Lokaler Ollama-Server oder Server im privaten Netzwerk, einschließlich Port. Keine Cloud-Dienste.",
+            "Local or private LAN Ollama server, including port. No cloud endpoints.",
+        ),
+        "Path to the local Ollama executable. Does not install or download models." => (
+            "Pfad zur lokalen Ollama-Programmdatei. Installiert oder lädt keine Modelle.",
+            "Path to the local Ollama executable. Does not install or download models.",
+        ),
+        "Combine placeholders with literal text to build filenames." => (
+            "Platzhalter und festen Text zur Bildung der Dateinamen kombinieren.",
+            "Combine placeholders with literal text to build filenames.",
+        ),
+        "Date pattern, for example yyyy-MM-dd." => (
+            "Datumsformat, zum Beispiel yyyy-MM-dd.",
+            "Date pattern, for example yyyy-MM-dd.",
+        ),
+        "Select a document to preview its filename using these settings." => (
+            "Ein Dokument auswählen, um den Dateinamen mit diesen Einstellungen zu prüfen.",
+            "Select a document to preview its filename using these settings.",
+        ),
+        "Correction can change digits and identifiers incorrectly. Always compare against the visible scan." => {
+            (
+                "Die KI-Korrektur kann Zahlen und Kennungen verfälschen. Immer mit dem sichtbaren Scan vergleichen.",
+                "Correction can change digits and identifiers incorrectly. Always compare against the visible scan.",
+            )
+        }
+        "Text-layer replacement permanently removes old OCR, is not undoable, and is refused for unsafe PDFs." => {
+            (
+                "Das Ersetzen der Textebene entfernt alte OCR dauerhaft und ist nicht rückgängig zu machen. Bei unsicheren PDFs wird es abgelehnt.",
+                "Text-layer replacement permanently removes old OCR, is not undoable, and is refused for unsafe PDFs.",
+            )
+        }
+        "Installed Tesseract language codes, separated by +. Independent of the interface language." => {
+            (
+                "Installierte Tesseract-Sprachcodes, getrennt durch +. Unabhängig von der Oberflächensprache.",
+                "Installed Tesseract language codes, separated by +. Independent of the interface language.",
+            )
+        }
+        "Directory classification reads folder paths only. Optional hash scan reads PDF bytes locally, without LLM calls." => {
+            (
+                "Die Ordnerklassifizierung liest nur Pfade. Die optionale Duplikatprüfung liest PDFs lokal, ohne KI-Anfragen.",
+                "Directory classification reads folder paths only. Optional hash scan reads PDF bytes locally, without LLM calls.",
+            )
+        }
+        "Duplicate coverage is incomplete until the optional scan finishes." => (
+            "Die Duplikaterkennung ist erst nach Abschluss der optionalen Prüfung vollständig.",
+            "Duplicate coverage is incomplete until the optional scan finishes.",
+        ),
+        "Absolute folder path. Select an existing folder with Browse." => (
+            "Absoluter Ordnerpfad. Über Durchsuchen einen vorhandenen Ordner wählen.",
+            "Absolute folder path. Select an existing folder with Browse.",
+        ),
+        "Ollama model directory containing manifests and blobs. Used for local model discovery; the server must use the same directory." => {
+            (
+                "Ollama-Modellordner mit manifests und blobs. Dient der lokalen Modellerkennung; der Server muss denselben Ordner verwenden.",
+                "Ollama model directory containing manifests and blobs. Used for local model discovery; the server must use the same directory.",
+            )
+        }
+        "Archive root folders. Destinations must be inside these folders; displayed paths are relative to them." => {
+            (
+                "Stammordner des Archivs. Ablageziele müssen darin liegen; angezeigte Pfade sind relativ dazu.",
+                "Archive root folders. Destinations must be inside these folders; displayed paths are relative to them.",
+            )
+        }
+        "Folders excluded from directory indexing and destination suggestions." => (
+            "Diese Ordner werden nicht indiziert und nicht als Ablageziel vorgeschlagen.",
+            "Folders excluded from directory indexing and destination suggestions.",
+        ),
+        "Undo is identity-checked and never overwrites. OCR text-layer replacement is not reversible." => {
+            (
+                "Rückgängig prüft die Dateiidentität und überschreibt niemals Dateien. Ersetzte OCR-Textebenen können nicht wiederhergestellt werden.",
+                "Undo is identity-checked and never overwrites. OCR text-layer replacement is not reversible.",
+            )
+        }
+        "Alle gespeicherten Dokumente, auch ohne Dateivorgang oder vorhandene PDF." => (
+            "Alle gespeicherten Dokumente, auch ohne Dateivorgang oder vorhandene PDF.",
+            "All saved documents, including those without file operations or an existing PDF.",
+        ),
+        "Choose an unoccupied recovery filename when the original undo path is occupied. No files are overwritten." => {
+            (
+                "Einen freien Dateinamen zur Wiederherstellung wählen, wenn der ursprüngliche Pfad belegt ist. Es wird nichts überschrieben.",
+                "Choose an unoccupied recovery filename when the original undo path is occupied. No files are overwritten.",
+            )
+        }
+        "Read-only test results" => ("Schreibgeschützte Testergebnisse", "Read-only test results"),
+        "Select a document to review prepared suggestions." => (
+            "Ein Dokument auswählen, um die Vorschläge zu prüfen.",
+            "Select a document to review prepared suggestions.",
+        ),
+        "Mit Windows starten" => ("Mit Windows starten", "Start with Windows"),
+        "ScanPilot bei der Windows-Anmeldung automatisch starten." => (
+            "ScanPilot bei der Windows-Anmeldung automatisch starten.",
+            "Start ScanPilot automatically when signing in to Windows.",
+        ),
+        "Minimiert starten" => ("Minimiert starten", "Start minimized"),
+        "Das Hauptfenster beim Start nicht anzeigen, sofern das Taskleistensymbol verfügbar ist." => {
+            (
+                "Das Hauptfenster beim Start nicht anzeigen, sofern das Taskleistensymbol verfügbar ist.",
+                "Hide the main window on startup when the tray icon is available.",
+            )
+        }
+        "In den Infobereich minimieren" => ("In den Infobereich minimieren", "Minimize to tray"),
+        "Beim Minimieren nur das Taskleistensymbol anzeigen." => (
+            "Beim Minimieren nur das Taskleistensymbol anzeigen.",
+            "Show only the tray icon when minimized.",
+        ),
+        "Beim Schließen weiterlaufen" => {
+            ("Beim Schließen weiterlaufen", "Keep running when closed")
+        }
+        "Das Schließen des Fensters beendet die Überwachung nicht. Beenden ist über Datei möglich." => {
+            (
+                "Das Schließen des Fensters beendet die Überwachung nicht. Beenden ist über Datei möglich.",
+                "Closing the window keeps monitoring active. Use File to exit.",
+            )
+        }
+        "Darstellung" => ("Darstellung", "Appearance"),
+        "Helle oder dunkle Darstellung oder die Windows-Einstellung verwenden." => (
+            "Helle oder dunkle Darstellung oder die Windows-Einstellung verwenden.",
+            "Choose light, dark or the Windows appearance setting.",
+        ),
+        "Sprache" => ("Sprache", "Language"),
+        "Sprache für Oberfläche und neue Zusammenfassungen. Gespeicherte Dokumenttexte werden nicht übersetzt." => {
+            (
+                "Sprache für Oberfläche und neue Zusammenfassungen. Gespeicherte Dokumenttexte werden nicht übersetzt.",
+                "Language for the interface and new summaries. Saved document text is not translated.",
+            )
+        }
+        "Vorhandene Dateien verarbeiten" => {
+            ("Vorhandene Dateien verarbeiten", "Process existing files")
+        }
+        "Bereits im Posteingang vorhandene PDFs ebenfalls verarbeiten." => (
+            "Bereits im Posteingang vorhandene PDFs ebenfalls verarbeiten.",
+            "Also process PDFs already present in the inbox.",
+        ),
+        "Unterordner überwachen" => ("Unterordner überwachen", "Monitor subfolders"),
+        "PDFs in Unterordnern des Posteingangs ebenfalls erfassen." => (
+            "PDFs in Unterordnern des Posteingangs ebenfalls erfassen.",
+            "Also discover PDFs in inbox subfolders.",
+        ),
+        "Wartezeit nach Dateiänderung (Sekunden)" => (
+            "Wartezeit nach Dateiänderung (Sekunden)",
+            "File settling delay (seconds)",
+        ),
+        "Warten, bis eine Datei fertig geschrieben ist, bevor die Verarbeitung beginnt." => (
+            "Warten, bis eine Datei fertig geschrieben ist, bevor die Verarbeitung beginnt.",
+            "Wait for file writes to finish before starting processing.",
+        ),
+        "Neue Ordner vorschlagen" => ("Neue Ordner vorschlagen", "Suggest new folders"),
+        "Die KI darf neue Unterordner vorschlagen. Ihre Erstellung muss ausdrücklich bestätigt werden." => {
+            (
+                "Die KI darf neue Unterordner vorschlagen. Ihre Erstellung muss ausdrücklich bestätigt werden.",
+                "Allow new subfolder suggestions. Creation requires explicit approval.",
+            )
+        }
+        "Ordnerkandidaten" => ("Ordnerkandidaten", "Folder candidates"),
+        "Maximale Anzahl vorhandener Ordner, die der KI zur Auswahl vorgelegt werden (1–256)." => {
+            (
+                "Maximale Anzahl vorhandener Ordner, die der KI zur Auswahl vorgelegt werden (1–256).",
+                "Maximum existing folders offered to the model for ranking (1–256).",
+            )
+        }
+        "Embeddings verwenden" => ("Embeddings verwenden", "Use embeddings"),
+        "Ordner mit dem ausgewählten Embedding-Modell semantisch suchen. Erfordert ein passendes installiertes Modell." => {
+            (
+                "Ordner mit dem ausgewählten Embedding-Modell semantisch suchen. Erfordert ein passendes installiertes Modell.",
+                "Search folders semantically with the selected embedding model. Requires a suitable installed model.",
+            )
+        }
+        "Indexintervall (Sekunden)" => (
+            "Indexintervall (Sekunden)",
+            "Index refresh interval (seconds)",
+        ),
+        "Zeit zwischen Aktualisierungen des Archiv-Ordnerindexes." => (
+            "Zeit zwischen Aktualisierungen des Archiv-Ordnerindexes.",
+            "Time between archive folder index updates.",
+        ),
+        "Duplikatprüfung aktivieren" => {
+            ("Duplikatprüfung aktivieren", "Enable duplicate scanning")
+        }
+        "PDF-Dateien lokal lesen und anhand ihres Hashwerts auf identische Inhalte prüfen." => (
+            "PDF-Dateien lokal lesen und anhand ihres Hashwerts auf identische Inhalte prüfen.",
+            "Read PDF bytes locally and compare hashes to find identical files.",
+        ),
+        "KI-Zeitlimit (Sekunden)" => ("KI-Zeitlimit (Sekunden)", "Model timeout (seconds)"),
+        "Maximale Wartezeit pro Ollama-Anfrage." => (
+            "Maximale Wartezeit pro Ollama-Anfrage.",
+            "Maximum time to wait for each Ollama request.",
+        ),
+        "Gleichzeitige KI-Anfragen" => ("Gleichzeitige KI-Anfragen", "Concurrent model requests"),
+        "Diese Version verarbeitet genau eine Anfrage gleichzeitig." => (
+            "Diese Version verarbeitet genau eine Anfrage gleichzeitig.",
+            "This version processes exactly one request at a time.",
+        ),
+        "Kontextgröße (Tokens)" => ("Kontextgröße (Tokens)", "Context size (tokens)"),
+        "Maximaler Modellkontext für Eingabe und Ausgabe. Größere Werte benötigen mehr Arbeitsspeicher." => {
+            (
+                "Maximaler Modellkontext für Eingabe und Ausgabe. Größere Werte benötigen mehr Arbeitsspeicher.",
+                "Maximum model context for input and output. Larger values need more memory.",
+            )
+        }
+        "Temperatur" => ("Temperatur", "Temperature"),
+        "Zufälligkeit der KI-Ausgabe. Kleine Werte liefern gleichmäßigere Ergebnisse (0–2)." => {
+            (
+                "Zufälligkeit der KI-Ausgabe. Kleine Werte liefern gleichmäßigere Ergebnisse (0–2).",
+                "Output randomness. Lower values produce more consistent results (0–2).",
+            )
+        }
+        "KI-Wiederholungen" => ("KI-Wiederholungen", "Model retries"),
+        "Anzahl erneuter Versuche bei fehlgeschlagenen oder ungültigen KI-Antworten (0–8)." => (
+            "Anzahl erneuter Versuche bei fehlgeschlagenen oder ungültigen KI-Antworten (0–8).",
+            "Retries for failed or invalid model responses (0–8).",
+        ),
+        "OCR-Modus" => ("OCR-Modus", "OCR mode"),
+        "Es wird immer eine frische Texterkennung durchgeführt. Unterstützter Wert: always." => (
+            "Es wird immer eine frische Texterkennung durchgeführt. Unterstützter Wert: always.",
+            "Fresh OCR is always performed. Supported value: always.",
+        ),
+        "OCR-Auflösung (DPI)" => ("OCR-Auflösung (DPI)", "OCR resolution (DPI)"),
+        "Auflösung für die Texterkennung (72–600). Höhere Werte benötigen mehr Zeit und Speicher." => {
+            (
+                "Auflösung für die Texterkennung (72–600). Höhere Werte benötigen mehr Zeit und Speicher.",
+                "OCR resolution (72–600). Higher values need more time and memory.",
+            )
+        }
+        "OCR mit KI korrigieren" => ("OCR mit KI korrigieren", "Correct OCR with a model"),
+        "Erkannten Text mit dem Korrekturmodell nachbearbeiten. Zahlen und Kennungen am Scan überprüfen." => {
+            (
+                "Erkannten Text mit dem Korrekturmodell nachbearbeiten. Zahlen und Kennungen am Scan überprüfen.",
+                "Refine recognized text with the correction model. Check numbers and identifiers against the scan.",
+            )
+        }
+        "Bildfähiges Modell verwenden" => ("Bildfähiges Modell verwenden", "Use vision model"),
+        "Die gescannte Seite zusätzlich an ein bildfähiges Korrekturmodell übergeben." => (
+            "Die gescannte Seite zusätzlich an ein bildfähiges Korrekturmodell übergeben.",
+            "Also supply the scanned page image to a vision-capable correction model.",
+        ),
+        "PDF-Textebene ersetzen" => ("PDF-Textebene ersetzen", "Replace PDF text layer"),
+        "Achtung: Ersetzt die bisherige OCR-Textebene dauerhaft. Diese Änderung ist nicht rückgängig zu machen." => {
+            (
+                "Achtung: Ersetzt die bisherige OCR-Textebene dauerhaft. Diese Änderung ist nicht rückgängig zu machen.",
+                "Warning: permanently replaces the existing OCR text layer. This cannot be undone.",
+            )
+        }
+        "Maximale Seitenzahl" => ("Maximale Seitenzahl", "Maximum pages"),
+        "Schutzgrenze für die Anzahl der Seiten eines Dokuments." => (
+            "Schutzgrenze für die Anzahl der Seiten eines Dokuments.",
+            "Safety limit for pages per document.",
+        ),
+        "Maximale PDF-Größe (MB)" => ("Maximale PDF-Größe (MB)", "Maximum PDF size (MB)"),
+        "Größere PDFs werden nicht automatisch verarbeitet." => (
+            "Größere PDFs werden nicht automatisch verarbeitet.",
+            "Larger PDFs are not automatically processed.",
+        ),
+        "OCR-Zeitlimit (Sekunden)" => ("OCR-Zeitlimit (Sekunden)", "OCR timeout (seconds)"),
+        "Maximale Laufzeit eines externen PDF- oder OCR-Prozesses." => (
+            "Maximale Laufzeit eines externen PDF- oder OCR-Prozesses.",
+            "Maximum runtime for each external PDF or OCR process.",
+        ),
+        "Seiten pro KI-Anfrage" => ("Seiten pro KI-Anfrage", "Pages per model request"),
+        "Anzahl gemeinsam verarbeiteter Seiten. Für kleine Modellkontexte reduzieren." => (
+            "Anzahl gemeinsam verarbeiteter Seiten. Für kleine Modellkontexte reduzieren.",
+            "Pages processed together. Reduce for smaller model contexts.",
+        ),
+        "Maximale Dateinamenlänge" => ("Maximale Dateinamenlänge", "Maximum filename length"),
+        "Länge des erzeugten Dateinamens einschließlich Erweiterung (24–240 Zeichen)." => (
+            "Länge des erzeugten Dateinamens einschließlich Erweiterung (24–240 Zeichen).",
+            "Generated filename length including extension (24–240 characters).",
+        ),
+        "Alternative Dateinamen" => ("Alternative Dateinamen", "Alternative filenames"),
+        "Anzahl zusätzlicher Namensvorschläge (0–3)." => (
+            "Anzahl zusätzlicher Namensvorschläge (0–3).",
+            "Number of additional filename suggestions (0–3).",
+        ),
+        "Benachrichtigungen aktivieren" => {
+            ("Benachrichtigungen aktivieren", "Enable notifications")
+        }
+        "Benachrichtigungen im Windows-Infobereich anzeigen." => (
+            "Benachrichtigungen im Windows-Infobereich anzeigen.",
+            "Show Windows tray notifications.",
+        ),
+        "Nach Umbenennung benachrichtigen" => {
+            ("Nach Umbenennung benachrichtigen", "Notify after renaming")
+        }
+        "Erfolgreiche Umbenennungen melden." => (
+            "Erfolgreiche Umbenennungen melden.",
+            "Report successful renames.",
+        ),
+        "Bei Fehlern benachrichtigen" => ("Bei Fehlern benachrichtigen", "Notify on errors"),
+        "Fehlgeschlagene Verarbeitung melden." => (
+            "Fehlgeschlagene Verarbeitung melden.",
+            "Report processing failures.",
+        ),
+        "Bei Duplikaten benachrichtigen" => {
+            ("Bei Duplikaten benachrichtigen", "Notify on duplicates")
+        }
+        "Byte-identische Dokumente melden. Dateien werden nicht automatisch gelöscht." => (
+            "Byte-identische Dokumente melden. Dateien werden nicht automatisch gelöscht.",
+            "Report byte-identical documents. Files are never deleted automatically.",
+        ),
+        "Abgleichintervall (Sekunden)" => (
+            "Abgleichintervall (Sekunden)",
+            "Reconciliation interval (seconds)",
+        ),
+        "Den Posteingang regelmäßig zusätzlich zur Dateisystemüberwachung prüfen (mindestens 3 Sekunden)." => {
+            (
+                "Den Posteingang regelmäßig zusätzlich zur Dateisystemüberwachung prüfen (mindestens 3 Sekunden).",
+                "Periodically check the inbox in addition to filesystem monitoring (at least 3 seconds).",
+            )
+        }
+        "Maximale Verarbeitungsversuche" => (
+            "Maximale Verarbeitungsversuche",
+            "Maximum processing retries",
+        ),
+        "Anzahl erneuter Verarbeitungsversuche für fehlgeschlagene Dokumente." => (
+            "Anzahl erneuter Verarbeitungsversuche für fehlgeschlagene Dokumente.",
+            "Retry limit for failed document processing.",
+        ),
+        "Protokollierungsstufe" => ("Protokollierungsstufe", "Log level"),
+        "Detailgrad der lokalen Protokolle: trace, debug, info, warn oder error." => (
+            "Detailgrad der lokalen Protokolle: trace, debug, info, warn oder error.",
+            "Local log verbosity: trace, debug, info, warn or error.",
+        ),
+        "Protokolle aufbewahren (Tage)" => {
+            ("Protokolle aufbewahren (Tage)", "Log retention (days)")
+        }
+        "Ältere Protokolldateien nach dieser Frist entfernen." => (
+            "Ältere Protokolldateien nach dieser Frist entfernen.",
+            "Remove older log files after this period.",
+        ),
+        "Custom filename…" => ("Eigener Dateiname…", "Custom filename…"),
+        "Rename" => ("Umbenennen", "Rename"),
+        "rename" => ("Umbenennung", "Rename"),
+        "file" | "move" => ("Ablage", "Filing"),
+        "undo" => ("Rückgängig", "Undo"),
+        "completed" | "committed" => ("Abgeschlossen", "Completed"),
+        "planned" => ("Geplant", "Planned"),
+        "Open match" => ("Duplikat öffnen", "Open match"),
+        "Compare externally" => ("Extern vergleichen", "Compare externally"),
+        "Original embedded text" => ("Ursprüngliche PDF-Textebene", "Original embedded text"),
+        "No saved summary available." => (
+            "Keine gespeicherte Zusammenfassung vorhanden.",
+            "No saved summary available.",
+        ),
+        "Confirm filing plan" => ("Ablage bestätigen", "Confirm filing plan"),
+        "Confirm rename plan" => ("Umbenennungen bestätigen", "Confirm rename plan"),
+        "Each item is revalidated by the engine. Conflicts never overwrite another file." => (
+            "Jeder Vorgang wird erneut geprüft. Bei Konflikten werden niemals Dateien überschrieben.",
+            "Each item is revalidated by the engine. Conflicts never overwrite another file.",
+        ),
+        "Results and individual failures appear in the inbox and operation history." => (
+            "Ergebnisse und einzelne Fehler erscheinen im Posteingang und im Verlauf.",
+            "Results and individual failures appear in the inbox and operation history.",
+        ),
+        "New folder" => ("Neuer Ordner", "New folder"),
+        "Approve this new directory" => (
+            "Neuen Ordner ausdrücklich genehmigen",
+            "Approve this new directory",
+        ),
+        "Target exists; engine will resolve safely or reject." => (
+            "Das Ziel existiert bereits; der Konflikt wird sicher aufgelöst oder der Vorgang abgelehnt.",
+            "Target exists; engine will resolve safely or reject.",
+        ),
+        "No destination selected — choose one in the table." => (
+            "Kein Ziel ausgewählt – bitte in der Tabelle auswählen.",
+            "No destination selected — choose one in the table.",
+        ),
+        "Confirm operations" => ("Vorgänge bestätigen", "Confirm operations"),
+        "Non-destructive test mode" => (
+            "Testmodus ohne Dateiänderungen",
+            "Non-destructive test mode",
+        ),
+        "Never renames, moves, rewrites or creates archive folders. Use Settings to test an unsaved draft." => {
+            (
+                "Ändert keine Dateien und erstellt keine Archivordner. Ungespeicherte Einstellungen lassen sich im Einstellungsfenster testen.",
+                "Never renames, moves, rewrites or creates archive folders. Use Settings to test an unsaved draft.",
+            )
+        }
+        "Select sample PDF and test…" => (
+            "Beispiel-PDF auswählen und testen…",
+            "Select sample PDF and test…",
+        ),
+        "Analyzing sample in background…" => (
+            "Beispieldokument wird im Hintergrund analysiert…",
+            "Analyzing sample in background…",
+        ),
+        "Confirm PDF import" => ("PDF-Import bestätigen", "Confirm PDF import"),
+        "Import" => ("Importieren", "Import"),
+        "Default: MOVE external originals into the inbox. This changes their location." => (
+            "Standard: Originaldateien werden in den Posteingang VERSCHOBEN. Dadurch ändert sich ihr Speicherort.",
+            "Default: MOVE external originals into the inbox. This changes their location.",
+        ),
+        "Copy instead (keep external originals; may create duplicates)" => (
+            "Stattdessen kopieren (Originale behalten; kann Duplikate erzeugen)",
+            "Copy instead (keep external originals; may create duplicates)",
+        ),
+        "Confirm import" => ("Import bestätigen", "Confirm import"),
+        "Confirm removal of inbox duplicate" => (
+            "Entfernen des Duplikats bestätigen",
+            "Confirm removal of inbox duplicate",
+        ),
+        "This removes the selected PDF from your inbox and sends it to the Windows Recycle Bin." => {
+            (
+                "Die ausgewählte PDF wird aus dem Posteingang in den Windows-Papierkorb verschoben.",
+                "This removes the selected PDF from your inbox and sends it to the Windows Recycle Bin.",
+            )
+        }
+        "Only this file will be removed:" => (
+            "Nur diese Datei wird entfernt:",
+            "Only this file will be removed:",
+        ),
+        "These matching files will NOT be removed:" => (
+            "Diese identischen Dateien werden NICHT entfernt:",
+            "These matching files will NOT be removed:",
+        ),
+        "The engine rechecks the file hash, inbox containment, and a surviving duplicate before removal. Restoring from the Windows Recycle Bin is separate from application Undo." => {
+            (
+                "Vor dem Entfernen werden Dateiidentität, Lage im Posteingang und ein verbleibendes Duplikat geprüft. Die Wiederherstellung aus dem Windows-Papierkorb erfolgt unabhängig von Rückgängig in ScanPilot.",
+                "The engine rechecks the file hash, inbox containment, and a surviving duplicate before removal. Restoring from the Windows Recycle Bin is separate from application Undo.",
+            )
+        }
+        "I reviewed the paths and explicitly approve recycling this inbox file." => (
+            "Ich habe die Pfade geprüft und genehmige das Verschieben dieser Datei in den Papierkorb.",
+            "I reviewed the paths and explicitly approve recycling this inbox file.",
+        ),
+        "Cancel — keep file" => ("Abbrechen – Datei behalten", "Cancel — keep file"),
+        "Confirm: move to Recycle Bin" => (
+            "Bestätigen: in den Papierkorb verschieben",
+            "Confirm: move to Recycle Bin",
+        ),
+        "Reset editor to default" => ("Standard wiederherstellen", "Reset editor to default"),
+        "Save prompt file" => ("KI-Anweisung speichern", "Save prompt file"),
+        "Preview in test mode" => ("Im Testmodus prüfen", "Preview in test mode"),
+        "Save prompt edits before testing. Prompts are local files; document text is untrusted data, never instructions." => {
+            (
+                "Änderungen vor dem Testen speichern. KI-Anweisungen sind lokale Dateien; Dokumenttext wird nie als Anweisung behandelt.",
+                "Save prompt edits before testing. Prompts are local files; document text is untrusted data, never instructions.",
+            )
+        }
+        "Stopping ScanPilot safely" => {
+            ("ScanPilot wird sicher beendet", "Stopping ScanPilot safely")
+        }
+        "Waiting for the worker to finish/checkpoint current work…" => (
+            "Warten, bis die aktuelle Arbeit abgeschlossen oder sicher gespeichert ist…",
+            "Waiting for the worker to finish/checkpoint current work…",
+        ),
+        "The window will close automatically when shutdown is complete." => (
+            "Das Fenster schließt sich automatisch nach dem sicheren Beenden.",
+            "The window will close automatically when shutdown is complete.",
+        ),
+        "Connecting to worker…" => (
+            "Verbindung zum Hintergrundprozess wird hergestellt…",
+            "Connecting to worker…",
+        ),
+        "Stopping worker safely…" => (
+            "Hintergrundprozess wird sicher beendet…",
+            "Stopping worker safely…",
+        ),
+        "Configuration submitted; worker will report validation/save errors." => (
+            "Einstellungen übergeben; mögliche Prüf- oder Speicherfehler werden angezeigt.",
+            "Configuration submitted; worker will report validation/save errors.",
+        ),
+        "Prompt saved; run a non-destructive sample test to preview its effect." => (
+            "KI-Anweisung gespeichert; die Wirkung lässt sich mit einem Test ohne Dateiänderungen prüfen.",
+            "Prompt saved; run a non-destructive sample test to preview its effect.",
+        ),
+        "Open Document Inbox" => ("Dokumenteneingang öffnen", "Open Document Inbox"),
+        "Open Scan Folder" => ("Scan-Ordner öffnen", "Open Scan Folder"),
+        "Pause Monitoring" => ("Überwachung pausieren", "Pause Monitoring"),
+        "Resume Monitoring" => ("Überwachung fortsetzen", "Resume Monitoring"),
+        "Refresh Directory Index" => ("Ordnerindex aktualisieren", "Refresh Directory Index"),
+        "Processing History" => ("Verarbeitungsverlauf", "Processing History"),
+        "Operation failed" => ("Vorgang fehlgeschlagen", "Operation failed"),
+        "Technical details (original)" => (
+            "Technische Details (Originalmeldung)",
+            "Technical details (original)",
+        ),
+        "Summary generation failed" => (
+            "Zusammenfassung konnte nicht erstellt werden",
+            "Summary generation failed",
+        ),
+        "Phone" => ("Telefon", "Phone"),
+        "Postal address" => ("Postanschrift", "Postal address"),
+        "Reference" => ("Referenz", "Reference"),
+        "Settings saved. Future jobs use the new settings." => (
+            "Einstellungen gespeichert. Neue Aufgaben verwenden die neuen Einstellungen.",
+            "Settings saved. Future jobs use the new settings.",
+        ),
+        "Monitoring paused. Current stage will finish safely." => (
+            "Überwachung pausiert. Der aktuelle Verarbeitungsschritt wird sicher abgeschlossen.",
+            "Monitoring paused. Current stage will finish safely.",
+        ),
+        "Monitoring resumed." => ("Überwachung fortgesetzt.", "Monitoring resumed."),
+        "Stopped safely. Completed stages are saved." => (
+            "Sicher beendet. Abgeschlossene Verarbeitungsschritte sind gespeichert.",
+            "Stopped safely. Completed stages are saved.",
+        ),
+        "Fresh OCR used instead of LLM correction." => (
+            "Frische Texterkennung statt KI-Korrektur verwendet.",
+            "Fresh OCR used instead of LLM correction.",
+        ),
+        "Original PDF text layer retained — text-layer replacement skipped." => (
+            "Ursprüngliche PDF-Textebene beibehalten – Ersetzen der Textebene übersprungen.",
+            "Original PDF text layer retained — text-layer replacement skipped.",
+        ),
+        "PDF text-layer replacement was skipped because AI correction could not be verified. The original PDF content is retained." => {
+            (
+                "Die PDF-Textebene wurde nicht ersetzt, da die KI-Korrektur nicht verifiziert werden konnte. Der ursprüngliche PDF-Inhalt bleibt erhalten.",
+                "PDF text-layer replacement was skipped because AI correction could not be verified. The original PDF content is retained.",
+            )
+        }
+        "Fresh OCR was explicitly selected. AI correction is skipped for this document; its PDF text layer will not be replaced." => {
+            (
+                "Frische Texterkennung wurde ausdrücklich ausgewählt. Die KI-Korrektur wird übersprungen und die PDF-Textebene bleibt unverändert.",
+                "Fresh OCR was explicitly selected. AI correction is skipped for this document; its PDF text layer will not be replaced.",
+            )
+        }
+        "Page-image correction is unavailable. Text-only correction was attempted instead." => (
+            "Bildgestützte Korrektur ist nicht verfügbar. Stattdessen wurde eine reine Textkorrektur versucht.",
+            "Page-image correction is unavailable. Text-only correction was attempted instead.",
+        ),
+        "Scanning archive PDF hashes locally. No filenames or PDF content are sent to Ollama." => (
+            "Lokale Duplikatprüfung im Archiv. Es werden keine Dateinamen oder PDF-Inhalte an Ollama gesendet.",
+            "Scanning archive PDF hashes locally. No filenames or PDF content are sent to Ollama.",
+        ),
+        "Extracts document metadata, suggests filenames and ranks archive folders." => (
+            "Ermittelt Dokumentmetadaten, schlägt Dateinamen vor und bewertet Archivordner.",
+            "Extracts document metadata, suggests filenames and ranks archive folders.",
+        ),
+        "Creates the short and detailed summaries. Uses the analysis model if no model is selected." => {
+            (
+                "Erstellt kurze und ausführliche Zusammenfassungen. Ohne Auswahl wird das Analysemodell verwendet.",
+                "Creates the short and detailed summaries. Uses the analysis model if no model is selected.",
+            )
+        }
+        "Answers questions from saved document text and conversation history. Uses the analysis model if no model is selected." => {
+            (
+                "Beantwortet Fragen anhand des gespeicherten Dokumenttexts und Gesprächsverlaufs. Ohne Auswahl wird das Analysemodell verwendet.",
+                "Answers questions from saved document text and conversation history. Uses the analysis model if no model is selected.",
+            )
+        }
+        "Corrects fresh OCR. Uses the analysis model if no model is selected. Vision requires an image-capable model." => {
+            (
+                "Korrigiert frische OCR. Ohne Auswahl wird das Analysemodell verwendet. Bildgestützte Korrektur erfordert ein bildfähiges Modell.",
+                "Corrects fresh OCR. Uses the analysis model if no model is selected. Vision requires an image-capable model.",
+            )
+        }
+        "Creates vectors for semantic folder search. Leave empty to disable; choose an embedding-capable model when enabling embeddings." => {
+            (
+                "Erstellt Vektoren für die semantische Ordnersuche. Ohne Auswahl deaktiviert; bei aktivierten Embeddings ein passendes Embedding-Modell auswählen.",
+                "Creates vectors for semantic folder search. Leave empty to disable; choose an embedding-capable model when enabling embeddings.",
+            )
+        }
+        _ => return text,
+    };
+    if GERMAN.get() { pair.0 } else { pair.1 }
+}
+
+pub fn status_text(text: &str) -> String {
+    if let Some((stage, name)) = text.split_once(": ")
+        && tr(stage) != stage
+    {
+        return format!("{}: {name}", tr(stage));
+    }
+    if GERMAN.get() {
+        if let Some(pages) = text.strip_prefix("Fresh OCR used on pages: ") {
+            return format!("Frische Texterkennung auf den Seiten: {pages}");
+        }
+        if let Some(rest) = text.strip_prefix("AI OCR correction could not be verified on page(s) ")
+            && let Some((pages, _)) = rest.split_once(". Complete fresh OCR")
+        {
+            return format!(
+                "Die KI-Korrektur konnte auf den Seiten {pages} nicht verifiziert werden. Stattdessen wird die vollständige frische Texterkennung verwendet; Analyse, Benennung und Ablage bleiben verfügbar."
+            );
+        }
+    }
+    for (prefix, de) in [
+        ("Indexed ", "Indiziert: "),
+        ("Ollama connection OK: ", "Ollama-Verbindung hergestellt: "),
+    ] {
+        if GERMAN.get() && text.starts_with(prefix) {
+            return format!(
+                "{de}{}",
+                text[prefix.len()..]
+                    .replace(
+                        " archive directories (directory names only)",
+                        " Archivordner (nur Ordnernamen)"
+                    )
+                    .replace(" installed model(s)", " installierte Modelle")
+            );
+        }
+    }
+    if let Some(number) = text.strip_suffix(" installed model(s)") {
+        return format!(
+            "{number} {}",
+            if GERMAN.get() {
+                "installierte Modelle"
+            } else {
+                "installed models"
+            }
+        );
+    }
+    tr(text).to_owned()
+}
+
+pub fn setting_description(key: &str) -> (&str, &str) {
+    match key {
+        "autostart" => (
+            "Mit Windows starten",
+            "ScanPilot bei der Windows-Anmeldung automatisch starten.",
+        ),
+        "start_minimized" => (
+            "Minimiert starten",
+            "Das Hauptfenster beim Start nicht anzeigen, sofern das Taskleistensymbol verfügbar ist.",
+        ),
+        "minimize_to_tray" => (
+            "In den Infobereich minimieren",
+            "Beim Minimieren nur das Taskleistensymbol anzeigen.",
+        ),
+        "close_to_tray" => (
+            "Beim Schließen weiterlaufen",
+            "Das Schließen des Fensters beendet die Überwachung nicht. Beenden ist über Datei möglich.",
+        ),
+        "theme" => (
+            "Darstellung",
+            "Helle oder dunkle Darstellung oder die Windows-Einstellung verwenden.",
+        ),
+        "language" => (
+            "Sprache",
+            "Sprache für Oberfläche und neue Zusammenfassungen. Gespeicherte Dokumenttexte werden nicht übersetzt.",
+        ),
+        "process_existing" => (
+            "Vorhandene Dateien verarbeiten",
+            "Bereits im Posteingang vorhandene PDFs ebenfalls verarbeiten.",
+        ),
+        "recursive" => (
+            "Unterordner überwachen",
+            "PDFs in Unterordnern des Posteingangs ebenfalls erfassen.",
+        ),
+        "settle_seconds" => (
+            "Wartezeit nach Dateiänderung (Sekunden)",
+            "Warten, bis eine Datei fertig geschrieben ist, bevor die Verarbeitung beginnt.",
+        ),
+        "allow_new_directory_suggestions" => (
+            "Neue Ordner vorschlagen",
+            "Die KI darf neue Unterordner vorschlagen. Ihre Erstellung muss ausdrücklich bestätigt werden.",
+        ),
+        "candidate_limit" => (
+            "Ordnerkandidaten",
+            "Maximale Anzahl vorhandener Ordner, die der KI zur Auswahl vorgelegt werden (1–256).",
+        ),
+        "use_embeddings" => (
+            "Embeddings verwenden",
+            "Ordner mit dem ausgewählten Embedding-Modell semantisch suchen. Erfordert ein passendes installiertes Modell.",
+        ),
+        "refresh_seconds" => (
+            "Indexintervall (Sekunden)",
+            "Zeit zwischen Aktualisierungen des Archiv-Ordnerindexes.",
+        ),
+        "hash_scan_enabled" => (
+            "Duplikatprüfung aktivieren",
+            "PDF-Dateien lokal lesen und anhand ihres Hashwerts auf identische Inhalte prüfen.",
+        ),
+        "timeout_seconds" => (
+            "KI-Zeitlimit (Sekunden)",
+            "Maximale Wartezeit pro Ollama-Anfrage.",
+        ),
+        "max_concurrent_requests" => (
+            "Gleichzeitige KI-Anfragen",
+            "Diese Version verarbeitet genau eine Anfrage gleichzeitig.",
+        ),
+        "context_tokens" => (
+            "Kontextgröße (Tokens)",
+            "Maximaler Modellkontext für Eingabe und Ausgabe. Größere Werte benötigen mehr Arbeitsspeicher.",
+        ),
+        "temperature" => (
+            "Temperatur",
+            "Zufälligkeit der KI-Ausgabe. Kleine Werte liefern gleichmäßigere Ergebnisse (0–2).",
+        ),
+        "retries" => (
+            "KI-Wiederholungen",
+            "Anzahl erneuter Versuche bei fehlgeschlagenen oder ungültigen KI-Antworten (0–8).",
+        ),
+        "mode" => (
+            "OCR-Modus",
+            "Es wird immer eine frische Texterkennung durchgeführt. Unterstützter Wert: always.",
+        ),
+        "dpi" => (
+            "OCR-Auflösung (DPI)",
+            "Auflösung für die Texterkennung (72–600). Höhere Werte benötigen mehr Zeit und Speicher.",
+        ),
+        "llm_correction" => (
+            "OCR mit KI korrigieren",
+            "Erkannten Text mit dem Korrekturmodell nachbearbeiten. Zahlen und Kennungen am Scan überprüfen.",
+        ),
+        "use_vision_when_available" => (
+            "Bildfähiges Modell verwenden",
+            "Die gescannte Seite zusätzlich an ein bildfähiges Korrekturmodell übergeben.",
+        ),
+        "replace_pdf_text_layer" => (
+            "PDF-Textebene ersetzen",
+            "Achtung: Ersetzt die bisherige OCR-Textebene dauerhaft. Diese Änderung ist nicht rückgängig zu machen.",
+        ),
+        "max_pages" => (
+            "Maximale Seitenzahl",
+            "Schutzgrenze für die Anzahl der Seiten eines Dokuments.",
+        ),
+        "max_pdf_mb" => (
+            "Maximale PDF-Größe (MB)",
+            "Größere PDFs werden nicht automatisch verarbeitet.",
+        ),
+        "process_timeout_seconds" => (
+            "OCR-Zeitlimit (Sekunden)",
+            "Maximale Laufzeit eines externen PDF- oder OCR-Prozesses.",
+        ),
+        "page_batch_size" => (
+            "Seiten pro KI-Anfrage",
+            "Anzahl gemeinsam verarbeiteter Seiten. Für kleine Modellkontexte reduzieren.",
+        ),
+        "max_filename_chars" => (
+            "Maximale Dateinamenlänge",
+            "Länge des erzeugten Dateinamens einschließlich Erweiterung (24–240 Zeichen).",
+        ),
+        "alternative_count" => (
+            "Alternative Dateinamen",
+            "Anzahl zusätzlicher Namensvorschläge (0–3).",
+        ),
+        "enabled" => (
+            "Benachrichtigungen aktivieren",
+            "Benachrichtigungen im Windows-Infobereich anzeigen.",
+        ),
+        "on_rename" => (
+            "Nach Umbenennung benachrichtigen",
+            "Erfolgreiche Umbenennungen melden.",
+        ),
+        "on_error" => (
+            "Bei Fehlern benachrichtigen",
+            "Fehlgeschlagene Verarbeitung melden.",
+        ),
+        "on_duplicate" => (
+            "Bei Duplikaten benachrichtigen",
+            "Byte-identische Dokumente melden. Dateien werden nicht automatisch gelöscht.",
+        ),
+        "reconcile_seconds" => (
+            "Abgleichintervall (Sekunden)",
+            "Den Posteingang regelmäßig zusätzlich zur Dateisystemüberwachung prüfen (mindestens 3 Sekunden).",
+        ),
+        "max_retries" => (
+            "Maximale Verarbeitungsversuche",
+            "Anzahl erneuter Verarbeitungsversuche für fehlgeschlagene Dokumente.",
+        ),
+        "log_level" => (
+            "Protokollierungsstufe",
+            "Detailgrad der lokalen Protokolle: trace, debug, info, warn oder error.",
+        ),
+        "log_retention_days" => (
+            "Protokolle aufbewahren (Tage)",
+            "Ältere Protokolldateien nach dieser Frist entfernen.",
+        ),
+        _ => (key, key),
+    }
+}

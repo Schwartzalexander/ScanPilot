@@ -116,6 +116,7 @@ fn dispatch_tray(sender: &Sender<TrayCommand>, command: TrayCommand) {
 pub struct TrayHandle {
     _icon: TrayIcon,
     pause: MenuItem,
+    items: Vec<(MenuItem, TrayCommand)>,
 }
 
 impl TrayHandle {
@@ -133,11 +134,13 @@ impl TrayHandle {
         ];
         let mut routes = Vec::new();
         let mut pause = None;
+        let mut localized_items = Vec::new();
         for (text, command) in items {
             let item = MenuItem::new(text, true, None);
             menu.append(&item)?;
             tracing::info!("Tray route {command:?}: {}", item.id().0);
             routes.push((item.id().clone(), command.clone()));
+            localized_items.push((item.clone(), command.clone()));
             if command == TrayCommand::Pause {
                 pause = Some(item);
             }
@@ -173,15 +176,38 @@ impl TrayHandle {
         Ok(Self {
             _icon: icon,
             pause: pause.context("Missing pause menu item")?,
+            items: localized_items,
         })
     }
 
     pub fn set_paused(&self, paused: bool) {
-        self.pause.set_text(if paused {
+        self.pause.set_text(crate::ui_text::tr(if paused {
             "Resume Monitoring"
         } else {
             "Pause Monitoring"
-        });
+        }));
+    }
+
+    pub fn set_language(&self, language: &str, paused: bool) {
+        crate::ui_text::set_language(language);
+        for (item, command) in &self.items {
+            let text = match command {
+                TrayCommand::Open => "Open Document Inbox",
+                TrayCommand::OpenInbox => "Open Scan Folder",
+                TrayCommand::Pause => {
+                    if paused {
+                        "Resume Monitoring"
+                    } else {
+                        "Pause Monitoring"
+                    }
+                }
+                TrayCommand::Refresh => "Refresh Directory Index",
+                TrayCommand::Settings => "Settings",
+                TrayCommand::History => "Processing History",
+                TrayCommand::Exit => "Exit",
+            };
+            item.set_text(crate::ui_text::tr(text));
+        }
     }
 }
 

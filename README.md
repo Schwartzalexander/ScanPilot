@@ -50,8 +50,11 @@ database while the application is running.
   an amber warning and preserves their original PDF text layer. It never uses an
   incomplete model response as document text.
 - ScanPilot renames a successfully analyzed PDF **in the inbox**.
-- Select a filename independently of the destination. Review the full destination
-  path and explicitly confirm filing. No automatic archive moves or duplicate deletion.
+- The inbox is a table: selecting a suggested filename renames immediately; selecting
+  a destination does not move the document until its move-arrow button is clicked.
+  Successful moves remove the row from the inbox and retain it in History.
+- Displayed archive paths are relative to the configured archive root. The OCR status
+  opens a detail dialog; other document actions are in the row's context menu.
 - History records renames/moves and supports hash-checked undo across restarts.
 - Drop PDFs onto the window and explicitly choose move or copy into the inbox.
 
@@ -59,14 +62,16 @@ database while the application is running.
 
 Right-click a document in the inbox **or History**:
 
-- **Zusammenfassung anzeigen** opens a separate native window with the summary
-  saved during initial analysis. Text is selectable and can be copied.
+- **Zusammenfassungen anzeigen** opens a separate native window with a short abstract
+  and a detailed summary targeting approximately 20% of the original word count.
+  Each has a copy button above its selectable text. Missing detailed summaries for
+  older profiles are generated on demand from saved OCR, without reopening the PDF.
 - **Fragen stellen** opens a separate document chat window. Questions and answers
   are saved per document. The configured local Ollama receives stored corrected
   OCR (or fresh OCR), summary and bounded conversation context. Long documents use
   relevant excerpts; the answer explicitly discloses partial context.
-- **Werte kopieren** lists recognized URLs, email addresses, postal addresses,
-  text codes/identifiers and phone numbers. One click copies the exact value;
+- **Werte kopieren** groups recognized values into URL, email, postal address,
+  code/identifier and phone submenus. One click copies the exact value;
   multiline addresses retain their line breaks.
 
 History also lists saved document profiles that have no file operation. These
@@ -91,8 +96,19 @@ behavior, not a separate clipboard-history database.
 ## Portable configuration
 
 All paths resolve from the executable directory, not the current working directory.
-The TOML settings editor exposes the complete configuration. Normal settings
-controls cover frequently changed fields. Changes apply to future jobs.
+All settings are visible within their categories, without duplicate or collapsed
+extra fields, and have explanatory tooltips. German and English interface languages
+are selectable under General. Changes apply to future jobs.
+
+Separate model selectors cover analysis/filing, OCR correction, summaries, document
+questions and embeddings. Installed models are loaded automatically from Ollama and
+the configured local manifest directory. Local discovery does not configure the
+Ollama server: it must use the same model directory to serve those models. Empty
+summary/question/correction selections use the analysis model for compatibility.
+
+The native PDF preview renders at display-aware resolution. Selectable OCR follows
+the scan's page coordinates; copied text reflects OCR and may contain recognition
+errors. Acrobat is not embedded; **Open PDF** opens the default external viewer.
 
 Important keys:
 
