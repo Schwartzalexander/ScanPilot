@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.2 — Windows PowerShell release compatibility
+
+- Handle GitHub CLI's expected “release not found” stderr as a normal release-creation check under Windows PowerShell 5.1.
+- Include the independently delivered chat-answer and status fix from 0.11.1.
+
 ## 0.11.1 — Deliver chat results independently of the main window
 
 - Fix completed answers and status updates remaining invisible while the main window is occluded, minimized or hidden in the tray.

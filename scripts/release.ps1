@@ -65,7 +65,11 @@ try {
     }
 
     $release = $null
-    & gh release view $Tag --json tagName,name,url,assets 2>$null | Out-Null
+    # Windows PowerShell 5 turns native stderr into a terminating error under
+    # ErrorActionPreference=Stop, even when redirected to $null. Merge stderr
+    # into the discarded success stream so "release not found" remains a
+    # normal nonzero exit code that can select the create-release path below.
+    & gh release view $Tag --json tagName,name,url,assets 2>&1 | Out-Null
     if ($LASTEXITCODE -eq 0) {
         if (-not $UploadToExistingRelease) {
             throw "GitHub release '$Tag' already exists. Use -UploadToExistingRelease only to add the package asset."
