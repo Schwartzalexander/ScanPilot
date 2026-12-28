@@ -144,6 +144,39 @@ impl Store {
         Ok(())
     }
 
+    /// Merge OCR only, without overwriting concurrent filing/analysis or restoring
+    /// a profile that was removed while OCR was running.
+    pub fn save_question_ocr(
+        &self,
+        source: &Document,
+        pages: Vec<crate::model::OcrPage>,
+    ) -> Result<Document> {
+        let mut connection = self.lock()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let body: String = transaction
+            .query_row(
+                "SELECT body FROM documents WHERE id=?1",
+                [&source.id],
+                |row| row.get(0),
+            )
+            .context("Document was removed during OCR")?;
+        let mut current: Document = serde_json::from_str(&body)?;
+        ensure!(
+            current.current_hash == source.current_hash && current.path == source.path,
+            "Document changed during OCR; ask again using its current location"
+        );
+        if !current.has_ocr_text() {
+            current.pages = pages;
+            transaction.execute(
+                "UPDATE documents SET body=?2 WHERE id=?1",
+                params![current.id, serde_json::to_string(&current)?],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(current)
+    }
+
     pub fn save_operation(&self, operation: &Operation) -> Result<()> {
         self.lock()?.execute(
             "INSERT INTO operations(id,body) VALUES(?1,?2)

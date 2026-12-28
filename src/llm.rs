@@ -761,7 +761,11 @@ impl Ollama {
             latest.role == "user",
             "Chat history must end with the latest user question"
         );
-        let pages = if document.corrected_pages.is_empty() {
+        let pages = if !document
+            .corrected_pages
+            .iter()
+            .any(|page| page.lines.iter().any(|line| !line.text.trim().is_empty()))
+        {
             &document.pages
         } else {
             &document.corrected_pages

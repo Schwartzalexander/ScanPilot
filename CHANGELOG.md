@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.0 — Responsive document questions
+
+- Allow submitting questions immediately while saved conversation history loads.
+- Process questions independently of inbox OCR, analysis and summary jobs; reuse the model client and its ChatGPT model cache.
+- Use saved OCR text without reading or uploading the PDF; run and persist local OCR only when recognized text is missing.
+- Add a persistent chat status bar with work phases and elapsed time.
+
 ## 0.10.2 — Automated portable releases
 
 - Add a PowerShell release script that builds, verifies, packages and publishes the portable Windows ZIP to GitHub Releases.

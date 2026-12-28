@@ -435,6 +435,36 @@ pub fn tr(text: &str) -> &str {
         "Dismiss" => ("Schließen", "Dismiss"),
         "Zusammenfassungen" => ("Zusammenfassungen", "Summaries"),
         "Wird geladen / beantwortet…" => ("Wird geladen / beantwortet…", "Loading / answering…"),
+        "Ready for your question" => ("Bereit für Ihre Frage", "Ready for your question"),
+        "Loading saved conversation — you can already send a question" => (
+            "Verlauf wird geladen – Sie können Ihre Frage bereits senden",
+            "Loading saved conversation — you can already send a question",
+        ),
+        "Question submitted — preparing context…" => (
+            "Frage übermittelt – Kontext wird vorbereitet…",
+            "Question submitted — preparing context…",
+        ),
+        "Loading saved document text…" => (
+            "Gespeicherter Dokumenttext wird geladen…",
+            "Loading saved document text…",
+        ),
+        "No saved text: running local OCR…" => (
+            "Kein gespeicherter Text: lokale OCR läuft…",
+            "No saved text: running local OCR…",
+        ),
+        "Saving recognized document text…" => (
+            "Erkannter Dokumenttext wird gespeichert…",
+            "Saving recognized document text…",
+        ),
+        "Preparing question and saved text…" => (
+            "Frage und gespeicherter Text werden vorbereitet…",
+            "Preparing question and saved text…",
+        ),
+        "Sending text context / waiting for model answer…" => (
+            "Textkontext senden / auf Modellantwort warten…",
+            "Sending text context / waiting for model answer…",
+        ),
+        "Saving answer…" => ("Antwort wird gespeichert…", "Saving answer…"),
         "Frage zum Dokument…" => ("Frage zum Dokument…", "Question about this document…"),
         "Senden" => ("Senden", "Send"),
         "Sie" => ("Sie", "You"),

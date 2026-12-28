@@ -107,6 +107,13 @@ pub struct Document {
 }
 
 impl Document {
+    pub fn has_ocr_text(&self) -> bool {
+        self.pages
+            .iter()
+            .chain(&self.corrected_pages)
+            .any(|page| page.lines.iter().any(|line| !line.text.trim().is_empty()))
+    }
+
     pub fn new(path: &std::path::Path, hash: String) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),

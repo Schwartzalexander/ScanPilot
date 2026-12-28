@@ -133,16 +133,34 @@ struct ChatWindow {
     input: String,
     submitted: Option<String>,
     busy: bool,
+    loading: bool,
+    status: String,
+    started: Option<Instant>,
     error: Option<String>,
 }
 
 impl ChatWindow {
+    fn loaded(&mut self, messages: Vec<ChatMessage>, error: Option<String>) {
+        self.loading = false;
+        // A late history read must never complete or replace a submitted request.
+        if !self.busy {
+            self.updated(messages, false, error);
+        }
+    }
+
     fn updated(&mut self, messages: Vec<ChatMessage>, busy: bool, error: Option<String>) {
         if error.is_none() || !messages.is_empty() || self.messages.is_empty() {
             self.messages = messages;
         }
         self.busy = busy;
         if !busy {
+            self.started = None;
+            self.status = if error.is_some() {
+                "Operation failed"
+            } else {
+                "Ready for your question"
+            }
+            .into();
             if error.is_none() && self.submitted.as_ref() == Some(&self.input) {
                 self.input.clear();
             }
@@ -768,6 +786,25 @@ impl App {
                     self.preview_key = None;
                     self.view = View::Test;
                 }
+                Event::ChatLoaded {
+                    id,
+                    messages,
+                    error,
+                } => {
+                    if let Some(window) = self.chat_windows.get(&id) {
+                        window
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .loaded(messages, error);
+                        ctx.request_repaint_of(document_window_id("chat", &id));
+                    }
+                }
+                Event::ChatStatus { id, status } => {
+                    if let Some(window) = self.chat_windows.get(&id) {
+                        window.lock().unwrap_or_else(|e| e.into_inner()).status = status.into();
+                        ctx.request_repaint_of(document_window_id("chat", &id));
+                    }
+                }
                 Event::ChatUpdated {
                     id,
                     messages,
@@ -1310,7 +1347,7 @@ impl App {
         if !state.open {
             state.open = true;
             state.title = document_window_title(doc);
-            state.busy = true;
+            state.loading = true;
             state.error = None;
             if self
                 .engine
@@ -1318,7 +1355,7 @@ impl App {
                 .send(Command::LoadChat(doc.id.clone()))
                 .is_err()
             {
-                state.busy = false;
+                state.loading = false;
                 state.error = Some("Hintergrundprozess ist nicht mehr verfügbar.".into());
             }
         }
@@ -1607,14 +1644,33 @@ impl App {
                         return;
                     }
                     let stopping = stopping.load(Ordering::Acquire);
+                    egui::TopBottomPanel::bottom("chat-status").show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            if state.busy || state.loading {
+                                ui.spinner();
+                                ctx.request_repaint_after(Duration::from_millis(100));
+                            }
+                            let status = if stopping {
+                                "Anwendung wird beendet – keine weiteren Fragen möglich."
+                            } else if state.busy {
+                                state.status.as_str()
+                            } else if state.loading {
+                                "Loading saved conversation — you can already send a question"
+                            } else if state.error.is_some() {
+                                "Operation failed"
+                            } else {
+                                "Ready for your question"
+                            };
+                            ui.label(tr(status));
+                            if let Some(started) = state.started {
+                                ui.label(format!("{} s", started.elapsed().as_secs()));
+                            }
+                        });
+                    });
                     egui::TopBottomPanel::bottom("chat-input").show(ctx, |ui| {
                         if let Some(error) = &state.error {
                             ui.colored_label(egui::Color32::LIGHT_RED, tr("Operation failed"));
                             ui.collapsing(tr("Technical details (original)"), |ui| { readonly_text(ui, error); });
-                        }
-                        if state.busy {
-                            ui.horizontal(|ui| { ui.spinner(); ui.label(tr("Wird geladen / beantwortet…")); });
-                            ctx.request_repaint_after(Duration::from_millis(250));
                         }
                         ui.add(egui::TextEdit::multiline(&mut state.input)
                             .hint_text(tr("Frage zum Dokument…")).desired_rows(3).desired_width(f32::INFINITY));
@@ -1624,6 +1680,8 @@ impl App {
                             match sender.send(Command::AskQuestion { id: id.clone(), question: question.clone() }) {
                                 Ok(()) => {
                                     state.busy = true;
+                                    state.started = Some(Instant::now());
+                                    state.status = "Question submitted — preparing context…".into();
                                     state.error = None;
                                     state.submitted = Some(question);
                                 }
@@ -6366,6 +6424,29 @@ mod tests {
         let messages = state.messages.clone();
         state.updated(messages, false, None);
         assert!(state.input.is_empty());
+    }
+
+    #[test]
+    fn chat_history_loading_does_not_block_or_complete_a_submitted_question() {
+        let mut state = ChatWindow {
+            loading: true,
+            input: "Can I send immediately?".into(),
+            ..Default::default()
+        };
+        assert!(!state.busy && !state.input.trim().is_empty());
+        state.busy = true;
+        state.submitted = Some(state.input.clone());
+        state.started = Some(Instant::now());
+        state.status = "Preparing question and saved text…".into();
+        state.loaded(vec![], None);
+        assert!(!state.loading);
+        assert!(state.busy);
+        assert!(state.submitted.is_some());
+        assert!(state.started.is_some());
+        assert_eq!(state.input, "Can I send immediately?");
+        state.updated(vec![], false, None);
+        assert!(state.input.is_empty());
+        assert!(state.started.is_none());
     }
 
     #[test]

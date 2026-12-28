@@ -105,6 +105,15 @@ pub enum Event {
         error: Option<String>,
     },
     TestResult(Document),
+    ChatLoaded {
+        id: String,
+        messages: Vec<ChatMessage>,
+        error: Option<String>,
+    },
+    ChatStatus {
+        id: String,
+        status: &'static str,
+    },
     ChatUpdated {
         id: String,
         messages: Vec<ChatMessage>,
@@ -181,34 +190,74 @@ pub fn spawn(app_dir: PathBuf, config: Config) -> Result<EngineHandle> {
             }
         })?;
     let exit_flag = stopped.clone();
-    let profile_database = app_dir.join("state.db");
-    let profile_events = events.clone();
+    let (chat_jobs, chat_rx) = mpsc::channel();
+    let chat_dir = app_dir.clone();
+    let chat_config = config.clone();
+    let chat_events = events.clone();
+    let chat_stopped = stopped.clone();
+    let chat_store = Store::open(&app_dir.join("state.db"))?;
+    let chat_thread = std::thread::Builder::new()
+        .name("scanpilot-chat".into())
+        .spawn(move || {
+            let worker = Worker::new(chat_dir, chat_config, chat_store, chat_events, chat_stopped);
+            let mut worker = worker;
+            let mut client = None;
+            loop {
+                if worker.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let command = match chat_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(command) => command,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                match command {
+                    Command::LoadChat(id) => {
+                        let result = worker.store.chat_messages(&id);
+                        let (messages, error) = match result {
+                            Ok(messages) => (messages, None),
+                            Err(error) => (vec![], Some(format!("{error:#}"))),
+                        };
+                        let _ = worker.events.send(Event::ChatLoaded {
+                            id,
+                            messages,
+                            error,
+                        });
+                    }
+                    Command::AskQuestion { id, question } => {
+                        if let Err(error) = worker.ask_question(&id, &question, &mut client) {
+                            worker.error(format!("Chat: {error:#}"));
+                        }
+                    }
+                    Command::Configure(config) => {
+                        if config.validate().is_ok() {
+                            worker.config = config;
+                            client = None;
+                        }
+                    }
+                    Command::Exit => break,
+                    _ => {}
+                }
+            }
+        })?;
     std::thread::Builder::new()
         .name("scanpilot-router".into())
         .spawn(move || {
             for command in commands {
                 match command {
-                    Command::LoadChat(id) => {
-                        // Cached conversation history does not wait behind OCR
-                        // or a model request and never requires the PDF.
-                        let result = Store::open(&profile_database)
-                            .and_then(|store| store.chat_messages(&id));
-                        let (messages, error) = match result {
-                            Ok(messages) => (messages, None),
-                            Err(error) => (vec![], Some(format!("{error:#}"))),
-                        };
-                        let _ = profile_events.send(Event::ChatUpdated {
-                            id,
-                            messages,
-                            busy: false,
-                            error,
-                        });
+                    command @ (Command::LoadChat(_) | Command::AskQuestion { .. }) => {
+                        let _ = chat_jobs.send(command);
+                    }
+                    Command::Configure(config) => {
+                        let _ = chat_jobs.send(Command::Configure(config.clone()));
+                        let _ = jobs.send(Command::Configure(config));
                     }
                     Command::Preview { path, page, zoom } => {
                         let _ = previews.send((path, page, zoom));
                     }
                     Command::Exit => {
                         exit_flag.store(true, Ordering::Relaxed);
+                        let _ = chat_jobs.send(Command::Exit);
                         let _ = jobs.send(Command::Exit);
                         break;
                     }
@@ -224,25 +273,12 @@ pub fn spawn(app_dir: PathBuf, config: Config) -> Result<EngineHandle> {
     std::thread::Builder::new()
         .name("scanpilot-worker".into())
         .spawn(move || {
-            let mut worker = Worker {
-                app_dir,
-                config,
-                store,
-                events,
-                stopped,
-                paused: false,
-                directories: vec![],
-                stable: HashMap::new(),
-                observed: HashMap::new(),
-                skipped: HashSet::new(),
-                summary_attempted: HashSet::new(),
-                last_scan: Instant::now() - Duration::from_secs(3600),
-                last_index: Instant::now() - Duration::from_secs(3600),
-            };
+            let mut worker = Worker::new(app_dir, config, store, events, stopped);
             if let Err(e) = worker.run(job_rx) {
                 worker.error(format!("Worker stopped: {e:#}"));
             }
             worker.stopped.store(true, Ordering::Release);
+            let _ = chat_thread.join();
             let _ = worker.events.send(Event::Finished);
         })?;
     Ok(EngineHandle { sender, receiver })
@@ -271,6 +307,32 @@ struct Worker {
     observed: HashMap<PathBuf, (u64, SystemTime)>,
     last_scan: Instant,
     last_index: Instant,
+}
+
+impl Worker {
+    fn new(
+        app_dir: PathBuf,
+        config: Config,
+        store: Store,
+        events: Sender<Event>,
+        stopped: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            app_dir,
+            config,
+            store,
+            events,
+            stopped,
+            paused: false,
+            directories: vec![],
+            stable: HashMap::new(),
+            observed: HashMap::new(),
+            skipped: HashSet::new(),
+            summary_attempted: HashSet::new(),
+            last_scan: Instant::now() - Duration::from_secs(3600),
+            last_index: Instant::now() - Duration::from_secs(3600),
+        }
+    }
 }
 
 /// Bridge the router's stop flag to cancellable native/PDF and HTTP backends.
@@ -1118,7 +1180,46 @@ impl Worker {
         Ok(())
     }
 
-    fn ask_question(&self, id: &str, question: &str) -> Result<()> {
+    fn chat_status(&self, id: &str, status: &'static str) {
+        let _ = self.events.send(Event::ChatStatus {
+            id: id.into(),
+            status,
+        });
+    }
+
+    fn question_document(&self, id: &str, pdf: &dyn PdfBackend) -> Result<Document> {
+        self.chat_status(id, "Loading saved document text…");
+        let mut document = self.find(id)?;
+        if !document.has_ocr_text() {
+            self.chat_status(id, "No saved text: running local OCR…");
+            let path = Path::new(&document.path);
+            filing::validate_pdf(path)?;
+            ensure!(
+                std::fs::metadata(path)?.len()
+                    <= self.config.ocr.max_pdf_mb.saturating_mul(1024 * 1024),
+                "PDF exceeds the configured file-size limit"
+            );
+            self.check_source(&document)?;
+            let pages = pdf.ocr(path, &self.config)?;
+            self.check_cancel()?;
+            self.check_source(&document)?;
+            crate::pdf::validate_pages(&pages)?;
+            self.chat_status(id, "Saving recognized document text…");
+            document = self.store.save_question_ocr(&document, pages)?;
+        }
+        ensure!(
+            document.has_ocr_text(),
+            "OCR did not recognize any document text"
+        );
+        Ok(document)
+    }
+
+    fn ask_question(
+        &self,
+        id: &str,
+        question: &str,
+        cached_client: &mut Option<Ollama>,
+    ) -> Result<()> {
         let mut user_saved = false;
         let result = (|| -> Result<()> {
             let question = question.trim();
@@ -1126,20 +1227,12 @@ impl Worker {
                 !question.is_empty() && question.chars().count() <= 8000,
                 "Enter a question of 1–8000 characters"
             );
-            let document = self.find(id)?;
-            ensure!(
-                document
-                    .pages
-                    .iter()
-                    .chain(&document.corrected_pages)
-                    .any(|p| p.lines.iter().any(|line| !line.text.trim().is_empty()))
-                    || document
-                        .metadata
-                        .as_ref()
-                        .is_some_and(|m| !m.summary.trim().is_empty()),
-                "No saved document text or summary is available. The file was not analyzed before it disappeared."
-            );
             self.check_cancel()?;
+            let pdf = PortablePdf::new(&self.app_dir);
+            let _pdf_cancellation =
+                CancellationBridge::new(self.stopped.clone(), vec![pdf.cancellation_handle()]);
+            let document = self.question_document(id, &pdf)?;
+            self.chat_status(id, "Preparing question and saved text…");
             if self
                 .store
                 .chat_messages(id)?
@@ -1161,11 +1254,16 @@ impl Worker {
             })?;
             user_saved = true;
             self.chat_update(id, true, None)?;
-            let client = Ollama::selected(&self.config, &self.app_dir)?;
+            if cached_client.is_none() {
+                *cached_client = Some(Ollama::selected(&self.config, &self.app_dir)?);
+            }
+            let client = cached_client.as_ref().unwrap();
             let _cancellation =
                 CancellationBridge::new(self.stopped.clone(), vec![client.cancellation_handle()]);
+            self.chat_status(id, "Sending text context / waiting for model answer…");
             let answer = client.answer_question(&document, &self.store.chat_messages(id)?)?;
             self.check_cancel()?;
+            self.chat_status(id, "Saving answer…");
             self.store.append_chat_message(&ChatMessage {
                 id: uuid::Uuid::new_v4().to_string(),
                 document_id: id.into(),
@@ -1311,7 +1409,9 @@ impl Worker {
                     error: result.err().map(|e| format!("{e:#}")),
                 });
             }
-            Command::AskQuestion { id, question } => self.ask_question(&id, &question)?,
+            Command::AskQuestion { id, question } => {
+                self.ask_question(&id, &question, &mut None)?
+            }
             Command::RetryFromDetails { id, correction } => {
                 let result = self.retry_from_details(&id, correction);
                 let _ = self.events.send(Event::OcrRetryFinished {
@@ -1918,6 +2018,64 @@ mod tests {
             signature.2 = Instant::now() - Duration::from_secs(2);
         }
         worker.reconcile()
+    }
+
+    #[test]
+    fn questions_reuse_saved_text_even_without_pdf_and_only_ocr_missing_text() -> Result<()> {
+        let (_temporary, worker) = worker()?;
+        let path = worker.config.inbox.path.join("question.pdf");
+        fs::write(&path, pdf_bytes('Q'))?;
+        let mut doc = Document::new(&path, filing::hash_file(&path)?);
+        worker.store.save(&doc)?;
+        let pdf = MockPdf::new();
+        let (events, receiver) = mpsc::channel();
+        let worker = Worker { events, ..worker };
+        let recognized = worker.question_document(&doc.id, &pdf)?;
+        assert!(recognized.has_ocr_text());
+        assert!(worker.find(&doc.id)?.has_ocr_text());
+        assert_eq!(pdf.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pdf.rewrites.load(Ordering::SeqCst), 0);
+        assert_eq!(pdf.previews.load(Ordering::SeqCst), 0);
+        assert!(receiver.try_iter().any(|event| matches!(
+            event,
+            Event::ChatStatus {
+                status: "No saved text: running local OCR…",
+                ..
+            }
+        )));
+        fs::remove_file(&path)?;
+        worker.question_document(&doc.id, &pdf)?;
+        assert_eq!(pdf.calls.load(Ordering::SeqCst), 1);
+        assert!(!receiver.try_iter().any(|event| matches!(
+            event,
+            Event::ChatStatus {
+                status: "No saved text: running local OCR…",
+                ..
+            }
+        )));
+
+        doc.corrected_pages = vec![page()];
+        doc.pages.clear();
+        worker.store.save(&doc)?;
+        worker.question_document(&doc.id, &pdf)?;
+        assert_eq!(pdf.calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn question_ocr_rejects_source_changes_without_saving_text() -> Result<()> {
+        let (_temporary, worker) = worker()?;
+        let path = worker.config.inbox.path.join("changed.pdf");
+        fs::write(&path, pdf_bytes('Q'))?;
+        let doc = Document::new(&path, filing::hash_file(&path)?);
+        worker.store.save(&doc)?;
+        let pdf = MockPdf {
+            mutate_during_ocr: true,
+            ..MockPdf::new()
+        };
+        assert!(worker.question_document(&doc.id, &pdf).is_err());
+        assert!(!worker.find(&doc.id)?.has_ocr_text());
+        Ok(())
     }
 
     #[test]

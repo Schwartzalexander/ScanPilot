@@ -23,15 +23,21 @@ fn wait_chat(
         let event = handle
             .receiver
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
-        if let Event::ChatUpdated {
-            id: document_id,
-            messages,
-            busy,
-            error,
-        } = event
-            && document_id == id
-            && !busy
-        {
+        let (document_id, messages, busy, error) = match event {
+            Event::ChatLoaded {
+                id,
+                messages,
+                error,
+            } => (id, messages, false, error),
+            Event::ChatUpdated {
+                id,
+                messages,
+                busy,
+                error,
+            } => (id, messages, busy, error),
+            _ => continue,
+        };
+        if document_id == id && !busy {
             if let Some(error) = error {
                 anyhow::bail!("Document chat failed: {error}");
             }
@@ -55,6 +61,90 @@ fn stop(handle: EngineHandle) -> Result<()> {
             return Ok(());
         }
     }
+}
+
+#[test]
+fn questions_finish_while_the_inbox_worker_is_waiting_on_model_discovery() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut document = Document::new(&root.path().join("missing.pdf"), "synthetic".into());
+    document.status = "filed".into();
+    document.pages = vec![OcrPage {
+        number: 1,
+        width: 595.0,
+        height: 842.0,
+        original_text: String::new(),
+        lines: vec![OcrLine {
+            id: "p1-l1".into(),
+            text: "Reference TEST-123456".into(),
+            bbox: [10.0, 20.0, 300.0, 40.0],
+        }],
+    }];
+    Store::open(&root.path().join("state.db"))?.save(&document)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut config = Config::default();
+    config.ollama.base_url = format!("http://{}", listener.local_addr()?);
+    config.ollama.analysis_model = "mock-local".into();
+    config.ollama.retries = 0;
+    config.ollama.timeout_seconds = 10;
+    let (blocked, ready) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        fn request(stream: &mut std::net::TcpStream) -> String {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                headers.extend_from_slice(&byte);
+            }
+            let header = String::from_utf8(headers).unwrap();
+            let length = header
+                .lines()
+                .find_map(|line| {
+                    line.to_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            if !body.is_empty() {
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert!(body.to_string().contains("TEST-123456"));
+                assert!(!body.to_string().contains("input_image"));
+            }
+            header
+        }
+        let (mut discovery, _) = listener.accept().unwrap();
+        assert!(request(&mut discovery).starts_with("GET /api/tags "));
+        blocked.send(()).unwrap();
+        let (mut question, _) = listener.accept().unwrap();
+        assert!(request(&mut question).starts_with("POST /api/chat "));
+        let answer = json!({"done":true,"message":{"content":
+            json!({"answer":"TEST-123456 (page 1)."}).to_string()}})
+        .to_string();
+        write!(question, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", answer.len(), answer).unwrap();
+        released.recv_timeout(Duration::from_secs(10)).unwrap();
+        let body = "{\"models\":[]}";
+        write!(discovery, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    });
+    let handle = engine::spawn(root.path().to_path_buf(), config)?;
+    handle.sender.send(Command::DiscoverModels)?;
+    ready.recv_timeout(Duration::from_secs(5))?;
+    handle.sender.send(Command::LoadChat(document.id.clone()))?;
+    handle.sender.send(Command::AskQuestion {
+        id: document.id.clone(),
+        question: "Which reference?".into(),
+    })?;
+    let messages = wait_chat(&handle, &document.id, 2)?;
+    assert!(messages[1].content.contains("TEST-123456"));
+    // Discovery is still blocked: chat must not depend on the inbox worker.
+    release.send(())?;
+    stop(handle)?;
+    server.join().unwrap();
+    Ok(())
 }
 
 #[test]
@@ -289,6 +379,17 @@ fn failed_status_write_still_releases_chat_loading_state_and_retains_question() 
         summary: "Saved test context".into(),
         ..Default::default()
     });
+    document.pages = vec![OcrPage {
+        number: 1,
+        width: 595.0,
+        height: 842.0,
+        original_text: String::new(),
+        lines: vec![OcrLine {
+            id: "p1-l1".into(),
+            text: "Saved test context".into(),
+            bbox: [10.0, 20.0, 300.0, 40.0],
+        }],
+    }];
     let db = root.path().join("state.db");
     Store::open(&db)?.save(&document)?;
     {
