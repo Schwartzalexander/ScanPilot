@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod codex;
 pub mod config;
 pub mod correction;
 pub mod embedding;

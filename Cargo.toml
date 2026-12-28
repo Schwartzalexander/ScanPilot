@@ -1,6 +1,6 @@
 [package]
 name = "scanpilot"
-version = "0.9.1"
+version = "0.10.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 description = "Portable local-first PDF inbox assistant"
@@ -12,6 +12,7 @@ chrono = { version = "0.4", features = ["serde"] }
 eframe = { version = "0.33", features = ["persistence"] }
 egui_extras = { version = "0.33", features = ["image", "svg"] }
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+keyring = { version = "3", features = ["windows-native"] }
 notify = "8"
 rand = "0.9"
 raw-window-handle = "0.6"
@@ -31,6 +32,8 @@ tray-icon = "0.21"
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "2"
+webbrowser = "1"
+zstd = "0.13"
 winreg = "0.55"
 
 [dev-dependencies]

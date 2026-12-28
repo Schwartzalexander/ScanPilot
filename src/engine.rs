@@ -704,7 +704,7 @@ impl Worker {
     }
     fn process(&mut self, doc: &mut Document, test: bool) -> Result<()> {
         let pdf = PortablePdf::new(&self.app_dir);
-        let llm = Ollama::new(&self.config, &self.app_dir)?;
+        let llm = Ollama::selected(&self.config, &self.app_dir)?;
         let _cancellation = CancellationBridge::new(
             self.stopped.clone(),
             vec![pdf.cancellation_handle(), llm.cancellation_handle()],
@@ -975,7 +975,9 @@ impl Worker {
         self.transition(doc, "classifying", test)?;
         let metadata = doc.metadata.as_ref().context("No metadata")?;
         let mut classification_error = None;
-        let candidates = if self.config.archive.use_embeddings {
+        let candidates = if self.config.archive.use_embeddings
+            && self.config.provider == crate::config::LlmProvider::Local
+        {
             match crate::embedding::retrieve(
                 &self.config,
                 &self.app_dir,
@@ -1159,7 +1161,7 @@ impl Worker {
             })?;
             user_saved = true;
             self.chat_update(id, true, None)?;
-            let client = Ollama::new(&self.config, &self.app_dir)?;
+            let client = Ollama::selected(&self.config, &self.app_dir)?;
             let _cancellation =
                 CancellationBridge::new(self.stopped.clone(), vec![client.cancellation_handle()]);
             let answer = client.answer_question(&document, &self.store.chat_messages(id)?)?;
@@ -1177,7 +1179,7 @@ impl Worker {
         if user_saved && error.is_some()
             && let Err(write_error) = self.store.append_chat_message(&ChatMessage {
                 id:uuid::Uuid::new_v4().to_string(),document_id:id.into(),role:"assistant".into(),
-                content:"[ScanPilot status] The local model request failed or was cancelled. No answer was produced. You can ask again after resolving the displayed error.".into(),
+                content:"[ScanPilot status] The model request failed or was cancelled. No answer was produced. You can ask again after resolving the displayed error.".into(),
                 created_at:chrono::Utc::now().to_rfc3339(),
             }) {
                 error = Some(format!("{} The request status could not be saved: {write_error:#}",
@@ -1189,7 +1191,7 @@ impl Worker {
     fn test_with_config(&mut self, path: &Path, config: Config) -> Result<()> {
         config.validate()?;
         let pdf = PortablePdf::new(&self.app_dir);
-        let llm = Ollama::new(&config, &self.app_dir)?;
+        let llm = Ollama::selected(&config, &self.app_dir)?;
         let _cancellation = CancellationBridge::new(
             self.stopped.clone(),
             vec![pdf.cancellation_handle(), llm.cancellation_handle()],
@@ -1235,8 +1237,13 @@ impl Worker {
                     if !config.inbox.path.is_dir() {
                         bail!("Choose an existing inbox directory");
                     }
-                    if config.ollama.analysis_model.is_empty() {
-                        bail!("Select an installed Ollama model");
+                    if config.analysis_model().trim().is_empty() {
+                        bail!("Select an analysis model");
+                    }
+                    if config.provider == crate::config::LlmProvider::Codex
+                        && !crate::codex::connected(&self.app_dir)?
+                    {
+                        bail!("Connect your OpenAI account before enabling ChatGPT processing");
                     }
                 }
                 crate::platform::set_autostart(
@@ -1265,7 +1272,7 @@ impl Worker {
             }
             Command::Refresh => self.refresh_index(),
             Command::DiscoverModels => {
-                let models = Ollama::new(&self.config, &self.app_dir)?.models()?;
+                let models = Ollama::selected(&self.config, &self.app_dir)?.models()?;
                 let _ = self.events.send(Event::Models(models));
             }
             Command::LoadChat(id) => self.chat_update(&id, false, None)?,
@@ -1288,7 +1295,7 @@ impl Worker {
                     } else {
                         &document.corrected_pages
                     };
-                    let client = Ollama::new(&self.config, &self.app_dir)?;
+                    let client = Ollama::selected(&self.config, &self.app_dir)?;
                     let _cancellation = CancellationBridge::new(
                         self.stopped.clone(),
                         vec![client.cancellation_handle()],

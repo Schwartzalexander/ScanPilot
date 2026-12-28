@@ -10,10 +10,78 @@ pub struct Config {
     pub inbox: Inbox,
     pub archive: Archive,
     pub ollama: OllamaConfig,
+    pub provider: LlmProvider,
+    pub codex: CodexConfig,
     pub ocr: Ocr,
     pub naming: Naming,
     pub notifications: Notifications,
     pub advanced: Advanced,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmProvider {
+    #[default]
+    Local,
+    Codex,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodexConfig {
+    pub analysis: ModelSelection,
+    pub correction: ModelSelection,
+    pub summary: ModelSelection,
+    pub question: ModelSelection,
+    pub timeout_seconds: u64,
+    pub context_tokens: usize,
+    pub retries: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelSelection {
+    pub model: String,
+    pub reasoning: String,
+}
+
+impl Default for ModelSelection {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            reasoning: "medium".into(),
+        }
+    }
+}
+
+impl From<String> for ModelSelection {
+    fn from(model: String) -> Self {
+        Self {
+            model,
+            ..Self::default()
+        }
+    }
+}
+
+pub(crate) fn valid_reasoning(effort: &str) -> bool {
+    !effort.is_empty()
+        && effort.len() <= 64
+        && effort
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-')
+}
+
+impl Default for CodexConfig {
+    fn default() -> Self {
+        Self {
+            analysis: ModelSelection::default(),
+            correction: ModelSelection::default(),
+            summary: ModelSelection::default(),
+            question: ModelSelection::default(),
+            timeout_seconds: 180,
+            context_tokens: 30000,
+            retries: 2,
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -214,6 +282,8 @@ impl Default for Config {
             inbox: Inbox::default(),
             archive: Archive::default(),
             ollama: OllamaConfig::default(),
+            provider: LlmProvider::default(),
+            codex: CodexConfig::default(),
             ocr: Ocr::default(),
             naming: Naming::default(),
             notifications: Notifications::default(),
@@ -222,6 +292,12 @@ impl Default for Config {
     }
 }
 impl Config {
+    pub fn analysis_model(&self) -> &str {
+        match self.provider {
+            LlmProvider::Local => &self.ollama.analysis_model,
+            LlmProvider::Codex => &self.codex.analysis.model,
+        }
+    }
     pub fn load(app_dir: &Path) -> Result<Self> {
         let path = app_dir.join("config.toml");
         if !path.exists() {
@@ -243,16 +319,37 @@ impl Config {
         if self.schema_version != 1 {
             bail!("Unsupported config schema version");
         }
-        let url = reqwest::Url::parse(&self.ollama.base_url).context("Invalid Ollama URL")?;
-        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-            bail!("Ollama URL must use HTTP or HTTPS");
-        }
-        if !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
+        if !(1..=86400).contains(&self.codex.timeout_seconds)
+            || !(2048..=1_048_576).contains(&self.codex.context_tokens)
+            || self.codex.retries > 8
         {
-            bail!("Ollama URL must not contain credentials, query parameters or fragments");
+            bail!("Invalid Codex timeout, context or retry limit");
+        }
+        for selection in [
+            &self.codex.analysis,
+            &self.codex.correction,
+            &self.codex.summary,
+            &self.codex.question,
+        ] {
+            if selection.model.len() > 256
+                || selection.model.chars().any(char::is_control)
+                || !valid_reasoning(&selection.reasoning)
+            {
+                bail!("Invalid Codex model or reasoning level");
+            }
+        }
+        if self.provider == LlmProvider::Local {
+            let url = reqwest::Url::parse(&self.ollama.base_url).context("Invalid Ollama URL")?;
+            if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+                bail!("Ollama URL must use HTTP or HTTPS");
+            }
+            if !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                bail!("Ollama URL must not contain credentials, query parameters or fragments");
+            }
         }
         if !["system", "light", "dark"].contains(&self.general.theme.as_str()) {
             bail!("Theme must be system, light or dark");
@@ -260,11 +357,12 @@ impl Config {
         if !["de", "en"].contains(&self.general.language.as_str()) {
             bail!("Language must be de or en");
         }
-        if !self.ollama.temperature.is_finite()
-            || !(0.0..=2.0).contains(&self.ollama.temperature)
-            || self.ollama.retries > 8
-            || self.ollama.context_tokens > 1_048_576
-            || self.ollama.timeout_seconds > 86400
+        if (self.provider == LlmProvider::Local
+            && (!self.ollama.temperature.is_finite()
+                || !(0.0..=2.0).contains(&self.ollama.temperature)
+                || self.ollama.retries > 8
+                || self.ollama.context_tokens > 1_048_576
+                || self.ollama.timeout_seconds > 86400))
             || self.ocr.process_timeout_seconds > 86400
             || self.ocr.max_pages > 10000
             || self.ocr.max_pdf_mb > 16384
@@ -290,15 +388,15 @@ impl Config {
             || self.ocr.max_pdf_mb == 0
             || self.ocr.page_batch_size == 0
             || self.ocr.process_timeout_seconds == 0
-            || self.ollama.timeout_seconds == 0
-            || self.ollama.context_tokens < 2048
+            || (self.provider == LlmProvider::Local
+                && (self.ollama.timeout_seconds == 0 || self.ollama.context_tokens < 2048))
             || self.archive.candidate_limit == 0
             || self.advanced.reconcile_seconds < 3
             || self.inbox.settle_seconds == 0
         {
             bail!("Resource limits must be positive; reconciliation >= 3 seconds, context >= 2048");
         }
-        if self.ollama.max_concurrent_requests != 1 {
+        if self.provider == LlmProvider::Local && self.ollama.max_concurrent_requests != 1 {
             bail!("This release processes one Ollama request at a time");
         }
         if !self.inbox.path.as_os_str().is_empty() && !self.inbox.path.is_absolute() {
@@ -310,7 +408,10 @@ impl Config {
         if self.archive.candidate_limit > 256 {
             bail!("Directory candidate limit must be at most 256");
         }
-        if self.archive.use_embeddings && self.ollama.embedding_model.trim().is_empty() {
+        if self.provider == LlmProvider::Local
+            && self.archive.use_embeddings
+            && self.ollama.embedding_model.trim().is_empty()
+        {
             bail!("Select an installed embedding model before enabling embeddings");
         }
         if !(24..=240).contains(&self.naming.max_filename_chars) {
@@ -357,6 +458,35 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_defaults_local_and_independent_task_choices_roundtrip() {
+        let mut config: Config =
+            toml::from_str("[ollama]\nanalysis_model = 'retained-local'\n").unwrap();
+        assert_eq!(config.provider, LlmProvider::Local);
+        assert_eq!(config.analysis_model(), "retained-local");
+        config.provider = LlmProvider::Codex;
+        config.codex.analysis = ModelSelection {
+            model: "cloud-analysis".into(),
+            reasoning: "high".into(),
+        };
+        config.codex.question = ModelSelection {
+            model: "cloud-chat".into(),
+            reasoning: "low".into(),
+        };
+        config.archive.use_embeddings = true;
+        config.ollama.base_url = "unused-invalid-local-url".into();
+        config.validate().unwrap();
+        let serialized = toml::to_string(&config).unwrap();
+        assert!(!serialized.contains("refresh_token") && !serialized.contains("access_token"));
+        let restored: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(restored.analysis_model(), "cloud-analysis");
+        assert_eq!(restored.codex.question.reasoning, "low");
+        assert_eq!(restored.codex.analysis.reasoning, "high");
+        assert_eq!(restored.ollama.analysis_model, "retained-local");
+        let mut invalid = restored;
+        invalid.codex.question.reasoning = "invalid effort\n".into();
+        assert!(invalid.validate().is_err());
+    }
     #[test]
     fn existing_configuration_defaults_new_language_and_job_models() {
         let config: Config =

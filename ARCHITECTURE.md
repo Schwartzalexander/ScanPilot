@@ -31,7 +31,16 @@ stops accepting new jobs and checkpoints the current stage at safe boundaries.
   existing file. Undo also verifies identity and rejects occupied original paths.
 - Filesystem operations use a persistent write-ahead journal because SQLite and
   filesystem changes cannot share a transaction.
-- API calls go only to the configured Ollama URL; there is no cloud fallback.
+- Local mode calls only the configured private/LAN Ollama URL, with no cloud fallback.
+- Explicit ChatGPT/Codex mode uses fixed OpenAI HTTPS OAuth and Codex endpoints.
+  Shared bounded document tasks/validation remain unchanged; models have no tools.
+  Document text, selected directory paths and optional page images cross this
+  boundary only when Codex is selected. There is no implicit provider fallback.
+- Browser OAuth uses PKCE/state, a short-lived loopback listener (1455/1457),
+  cancellation and expiry. Refresh tokens live in profile-specific Windows
+  credentials, not portable config/database/backups; access tokens stay in memory.
+  Refresh rotation and disconnect are serialized. Existing OpenCode/Codex stores
+  are never accessed. Disconnect removes local credentials, not other sessions.
 
 ## PDF backend decision
 
@@ -67,7 +76,7 @@ new JSON fields have serde defaults for schema-1 profile compatibility. Startup
 backfills values from saved corrected/fresh OCR, never by reopening a missing PDF.
 Summary and chat are native deferred viewports and do not depend on file existence.
 
-Q&A reads only persisted profile context. Its local-only client supplies all text
+Q&A reads only persisted profile context. Its selected-provider client supplies all text
 when it fits, otherwise lexically selected page excerpts plus the stored summary.
 Full chat history remains in SQLite even when only recent complete turns fit in
 the model request. Context/history omissions are disclosed. Failed/interrupted

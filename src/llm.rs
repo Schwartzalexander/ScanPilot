@@ -1,6 +1,6 @@
-//! Blocking, bounded Ollama client. Model output is data, never filesystem authority.
+//! Shared bounded document tasks, with explicit local or ChatGPT transport.
 use crate::{
-    config::Config,
+    config::{Config, LlmProvider, ModelSelection},
     index::Directory,
     model::{ChatMessage, Destination, Document, Metadata, OcrPage},
 };
@@ -37,13 +37,17 @@ pub trait LlmBackend: Send + Sync {
     fn rank(&self, metadata: &Metadata, dirs: &[Directory]) -> Result<Vec<Destination>>;
 }
 
+enum Transport {
+    Local { client: Client, base_url: Url },
+    Codex(crate::codex::Codex),
+}
+
 pub struct Ollama {
-    client: Client,
-    base_url: Url,
-    analysis_model: String,
-    correction_model: String,
-    summary_model: String,
-    question_model: String,
+    transport: Transport,
+    analysis_model: ModelSelection,
+    correction_model: ModelSelection,
+    summary_model: ModelSelection,
+    question_model: ModelSelection,
     language: String,
     embedding_model: String,
     context_tokens: usize,
@@ -56,6 +60,42 @@ pub struct Ollama {
 }
 
 impl Ollama {
+    /// Select only the explicitly configured provider. `new` remains local-only
+    /// for embedding retrieval and existing local integrations.
+    pub fn selected(config: &Config, app_dir: &Path) -> Result<Self> {
+        if config.provider == LlmProvider::Local {
+            return Self::new(config, app_dir);
+        }
+        config.validate()?;
+        initialize_prompts(app_dir)?;
+        let fallback = |selection: &ModelSelection| {
+            let mut selected = selection.clone();
+            if selected.model.trim().is_empty() {
+                selected.model = config.codex.analysis.model.clone();
+            }
+            selected
+        };
+        Ok(Self {
+            transport: Transport::Codex(crate::codex::Codex::new(
+                app_dir,
+                config.codex.timeout_seconds,
+            )?),
+            analysis_model: config.codex.analysis.clone(),
+            correction_model: fallback(&config.codex.correction),
+            summary_model: fallback(&config.codex.summary),
+            question_model: fallback(&config.codex.question),
+            language: config.general.language.clone(),
+            embedding_model: String::new(),
+            context_tokens: config.codex.context_tokens,
+            temperature: 0.0,
+            retries: config.codex.retries,
+            batch_size: config.ocr.page_batch_size,
+            allow_new_directories: config.archive.allow_new_directory_suggestions,
+            prompts: app_dir.join("prompts"),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
     pub fn new(config: &Config, app_dir: &Path) -> Result<Self> {
         initialize_prompts(app_dir)?;
         let url = Url::parse(&config.ollama.base_url).context("Ollama URL is invalid")?;
@@ -112,25 +152,30 @@ impl Ollama {
             .build()
             .context("Create Ollama HTTP client")?;
         Ok(Self {
-            client,
-            base_url: url,
-            analysis_model: config.ollama.analysis_model.clone(),
+            transport: Transport::Local {
+                client,
+                base_url: url,
+            },
+            analysis_model: config.ollama.analysis_model.clone().into(),
             summary_model: if config.ollama.summary_model.is_empty() {
                 config.ollama.analysis_model.clone()
             } else {
                 config.ollama.summary_model.clone()
-            },
+            }
+            .into(),
             question_model: if config.ollama.question_model.is_empty() {
                 config.ollama.analysis_model.clone()
             } else {
                 config.ollama.question_model.clone()
-            },
+            }
+            .into(),
             language: config.general.language.clone(),
             correction_model: if config.ollama.correction_model.trim().is_empty() {
                 config.ollama.analysis_model.clone()
             } else {
                 config.ollama.correction_model.clone()
-            },
+            }
+            .into(),
             context_tokens: config.ollama.context_tokens,
             embedding_model: config.ollama.embedding_model.clone(),
             temperature: config.ollama.temperature,
@@ -155,13 +200,13 @@ impl Ollama {
     fn check_cancelled(&self) -> Result<()> {
         ensure!(
             !self.cancelled.load(Ordering::Acquire),
-            "Ollama processing cancelled"
+            "Model processing cancelled"
         );
         Ok(())
     }
 
-    fn endpoint(&self, endpoint: &str) -> Url {
-        let mut url = self.base_url.clone();
+    fn endpoint(base_url: &Url, endpoint: &str) -> Url {
+        let mut url = base_url.clone();
         url.set_path(&format!(
             "{}/api/{endpoint}",
             url.path().trim_end_matches('/')
@@ -197,7 +242,7 @@ impl Ollama {
         let budget = self.context_tokens.saturating_sub(system.len() + 256) / 3;
         ensure!(
             budget >= 256,
-            "Prompt is too large for the configured Ollama context; shorten it or increase context_tokens"
+            "Prompt is too large for the configured model context; shorten it or increase context_tokens"
         );
         Ok(budget)
     }
@@ -215,12 +260,15 @@ impl Ollama {
     }
 
     fn http_json(&self, endpoint: &str, body: Option<&Value>) -> Result<Value> {
+        let Transport::Local { client, base_url } = &self.transport else {
+            bail!("Local-only endpoint cannot be used with ChatGPT");
+        };
         let mut last_error = None;
         for attempt in 0..=self.retries {
             self.check_cancelled()?;
             let request = match body {
-                Some(body) => self.client.post(self.endpoint(endpoint)).json(body),
-                None => self.client.get(self.endpoint(endpoint)),
+                Some(body) => client.post(Self::endpoint(base_url, endpoint)).json(body),
+                None => client.get(Self::endpoint(base_url, endpoint)),
             };
             match request.send() {
                 Ok(response) => {
@@ -266,7 +314,7 @@ impl Ollama {
 
     fn structured<T, F>(
         &self,
-        model: &str,
+        model: &ModelSelection,
         system: &str,
         input: &Value,
         schema: Value,
@@ -281,7 +329,7 @@ impl Ollama {
 
     fn structured_message<T, F>(
         &self,
-        model: &str,
+        model: &ModelSelection,
         system: &str,
         input: (&Value, Option<&[u8]>),
         schema: Value,
@@ -292,14 +340,11 @@ impl Ollama {
         F: Fn(&T) -> Result<()>,
     {
         let (input, image) = input;
-        ensure!(
-            !model.trim().is_empty(),
-            "Select an installed Ollama model in settings"
-        );
+        ensure!(!model.model.trim().is_empty(), "Select a model in settings");
         let user = serde_json::to_string(input)?;
         ensure!(
             user.len() <= self.budget(system)?,
-            "Input does not fit the configured Ollama context. Increase context_tokens or reduce the page batch size; no text was truncated."
+            "Input does not fit the configured model context. Increase context_tokens or reduce the page batch size; no text was truncated."
         );
         let image_reserve = if image.is_some() { 4096 } else { 0 };
         let output_budget = self
@@ -309,12 +354,35 @@ impl Ollama {
             output_budget >= 256,
             "The page image and OCR text leave insufficient model context. Increase context_tokens or disable vision correction."
         );
+        if let Transport::Codex(codex) = &self.transport {
+            let mut last = None;
+            for attempt in 0..=self.retries {
+                self.check_cancelled()?;
+                let content =
+                    codex.structured(model, system, &user, image, &schema, &self.cancelled)?;
+                let result = (|| {
+                    let output: T = serde_json::from_str(&content).map_err(|_| {
+                        anyhow::anyhow!("Model output does not match the required JSON schema")
+                    })?;
+                    validate(&output)?;
+                    Ok(output)
+                })();
+                match result {
+                    Ok(output) => return Ok(output),
+                    Err(error) => last = Some(error),
+                }
+                if attempt < self.retries {
+                    self.backoff(attempt)?;
+                }
+            }
+            return Err(last.unwrap_or_else(|| anyhow::anyhow!("Invalid model output")));
+        }
         let mut user_message = json!({"role":"user","content":user});
         if let Some(png) = image {
             user_message["images"] = json!([STANDARD.encode(png)]);
         }
         let body = json!({
-            "model": model, "stream": false, "think": false, "format": schema,
+            "model": model.model, "stream": false, "think": false, "format": schema,
             "messages": [
                 {"role":"system","content":system},
                 user_message
@@ -365,6 +433,9 @@ impl Ollama {
     }
 
     pub fn models(&self) -> Result<Vec<String>> {
+        if let Transport::Codex(codex) = &self.transport {
+            return Ok(codex.models()?.into_iter().map(|model| model.id).collect());
+        }
         let value = self.http_json("tags", None)?;
         let values = value["models"]
             .as_array()
@@ -470,11 +541,19 @@ impl Ollama {
     /// Discover once per processing configuration/job, never on an idle health loop.
     /// Missing/unsupported capabilities are errors, not an implicit text-only fallback.
     pub fn supports_vision(&self) -> Result<bool> {
+        if let Transport::Codex(codex) = &self.transport {
+            return codex
+                .models()?
+                .iter()
+                .find(|model| model.id == self.correction_model.model)
+                .map(|model| model.vision)
+                .context("Selected correction model is not available for this ChatGPT account");
+        }
         ensure!(
-            !self.correction_model.trim().is_empty(),
+            !self.correction_model.model.trim().is_empty(),
             "Select an installed correction or analysis model before enabling vision"
         );
-        let response = self.http_json("show", Some(&json!({"model":self.correction_model})))
+        let response = self.http_json("show", Some(&json!({"model":self.correction_model.model})))
             .context("Cannot discover correction-model capabilities. Upgrade Ollama, select an installed model, or disable OCR vision.")?;
         let capabilities = response["capabilities"].as_array()
             .context("Ollama /api/show did not return capabilities. Upgrade Ollama or disable OCR vision in settings.")?;
@@ -1558,6 +1637,37 @@ mod tests {
     use crate::model::OcrLine;
     use std::net::TcpListener;
 
+    #[test]
+    fn codex_selection_never_initializes_ollama_and_keeps_per_task_reasoning() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            provider: LlmProvider::Codex,
+            ..Config::default()
+        };
+        config.ollama.base_url = "unused-invalid-local-url".into();
+        config.codex.analysis = ModelSelection {
+            model: "cloud-analysis".into(),
+            reasoning: "high".into(),
+        };
+        config.codex.correction.reasoning = "low".into();
+        config.codex.question = ModelSelection {
+            model: "cloud-chat".into(),
+            reasoning: "max".into(),
+        };
+        let client = Ollama::selected(&config, dir.path()).unwrap();
+        assert!(matches!(client.transport, Transport::Codex(_)));
+        assert_eq!(client.analysis_model.model, "cloud-analysis");
+        assert_eq!(client.correction_model.model, "cloud-analysis");
+        assert_eq!(client.correction_model.reasoning, "low");
+        assert_eq!(client.question_model.model, "cloud-chat");
+        assert_eq!(client.question_model.reasoning, "max");
+        // Even accidental local-only endpoint use is rejected before networking.
+        assert!(client.http_json("embed", Some(&json!({}))).is_err());
+        assert!(Ollama::new(&config, dir.path()).is_err());
+        client.cancel();
+        assert!(client.check_cancelled().is_err());
+    }
+
     fn sample() -> OcrPage {
         OcrPage {
             number: 1,
@@ -2309,7 +2419,10 @@ mod tests {
             }
         }
         let (url, handle, requests) = recording_server(responses);
-        client.base_url = Url::parse(&url).unwrap();
+        let Transport::Local { base_url, .. } = &mut client.transport else {
+            unreachable!()
+        };
+        *base_url = Url::parse(&url).unwrap();
         let corrected = client.correct(&pages).unwrap();
         handle.join().unwrap();
         let mut coverage = HashSet::new();

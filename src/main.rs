@@ -89,7 +89,7 @@ fn run_session(args: Vec<String>, app_dir: PathBuf, config: Config) -> Result<()
         let before = filing::hash_file(&path)?;
         let pdf = PortablePdf::new(&app_dir);
         let pages = pdf.ocr(&path, &config)?;
-        let llm = Ollama::new(&config, &app_dir)?;
+        let llm = Ollama::selected(&config, &app_dir)?;
         let correction = scanpilot::correction::correct_document(
             &pages,
             &config,
@@ -116,7 +116,9 @@ fn run_session(args: Vec<String>, app_dir: PathBuf, config: Config) -> Result<()
             &config.naming,
         )?;
         let directories = scanpilot::index::build(&config, &app_dir)?;
-        let candidates = if config.archive.use_embeddings {
+        let candidates = if config.archive.use_embeddings
+            && config.provider == scanpilot::config::LlmProvider::Local
+        {
             scanpilot::embedding::retrieve(
                 &config,
                 &app_dir,

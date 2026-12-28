@@ -2,7 +2,7 @@
 use crate::ui_table::{Column as DocumentColumn, TablePreferences, creation_date, ocr_status};
 use crate::ui_text::{self, set_language, setting_description, tr};
 use crate::{
-    config::Config,
+    config::{Config, LlmProvider, ModelSelection},
     engine::{Command, EngineHandle, Event},
     model::{ChatMessage, CorrectionState, Destination, Document, DocumentValue, Operation},
     platform::{TrayCommand, TrayHandle},
@@ -346,6 +346,27 @@ impl StartupWindows {
     }
 }
 
+enum CodexUpdate {
+    Connection(bool),
+    SignedIn,
+    Models(Vec<crate::codex::CodexModel>),
+}
+
+#[derive(Default)]
+struct CodexSettings {
+    checked: bool,
+    connected: Option<bool>,
+    models: Vec<crate::codex::CodexModel>,
+    pending: Option<Receiver<std::result::Result<CodexUpdate, String>>>,
+    cancelled: Arc<AtomicBool>,
+    signing_in: bool,
+}
+impl Drop for CodexSettings {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
 struct App {
     app_dir: PathBuf,
     config: Config,
@@ -369,6 +390,7 @@ struct App {
     errors: Vec<String>,
     models: Vec<String>,
     model_discovery: Option<Receiver<std::result::Result<Vec<String>, String>>>,
+    codex_settings: CodexSettings,
     settings: bool,
     about: bool,
     raw_editor: bool,
@@ -483,6 +505,7 @@ impl App {
             errors,
             models: vec![],
             model_discovery: None,
+            codex_settings: CodexSettings::default(),
             settings,
             about: false,
             raw_editor: false,
@@ -571,6 +594,34 @@ impl App {
     }
 
     fn drain(&mut self, ctx: &egui::Context) {
+        if let Some(result) = self
+            .codex_settings
+            .pending
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            self.codex_settings.pending = None;
+            self.codex_settings.signing_in = false;
+            match result {
+                Ok(CodexUpdate::Connection(connected)) => {
+                    self.codex_settings.connected = Some(connected);
+                    self.codex_settings.models.clear();
+                    if connected {
+                        self.codex_action("models");
+                    }
+                }
+                Ok(CodexUpdate::SignedIn) => {
+                    self.codex_settings.connected = Some(true);
+                    self.codex_settings.models.clear();
+                    self.codex_action("models");
+                }
+                Ok(CodexUpdate::Models(models)) => {
+                    self.codex_settings.connected = Some(true);
+                    self.codex_settings.models = models;
+                }
+                Err(error) => self.errors.push(format!("ChatGPT/Codex: {error}")),
+            }
+        }
         if let Some(result) = self
             .model_discovery
             .as_ref()
@@ -805,6 +856,7 @@ impl App {
     fn request_exit(&mut self) {
         if !self.exit_started {
             self.exit_started = true;
+            self.codex_settings.cancelled.store(true, Ordering::Release);
             self.windows_stopping.store(true, Ordering::Release);
             self.status = "Stopping worker safely…".into();
             self.send(Command::Exit);
@@ -857,6 +909,10 @@ impl App {
     }
 
     fn discover_models(&mut self) {
+        if self.draft.provider == LlmProvider::Codex {
+            self.codex_action("check");
+            return;
+        }
         if self.model_discovery.is_some() {
             return;
         }
@@ -870,6 +926,112 @@ impl App {
         std::thread::spawn(move || {
             let result = discover_installed_models(&config, &app_dir);
             let _ = sender.send(result.map_err(|error| format!("{error:#}")));
+        });
+    }
+
+    fn codex_action(&mut self, action: &'static str) {
+        if self.codex_settings.pending.is_some() {
+            return;
+        }
+        self.codex_settings.checked = true;
+        self.codex_settings.cancelled = Arc::new(AtomicBool::new(false));
+        self.codex_settings.signing_in = action == "login";
+        let cancelled = self.codex_settings.cancelled.clone();
+        let app_dir = self.app_dir.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.codex_settings.pending = Some(receiver);
+        std::thread::spawn(move || {
+            let result = (|| -> Result<CodexUpdate> {
+                match action {
+                    "login" => {
+                        crate::codex::login(&app_dir, &cancelled)?;
+                        Ok(CodexUpdate::SignedIn)
+                    }
+                    "disconnect" => {
+                        crate::codex::disconnect(&app_dir)?;
+                        Ok(CodexUpdate::Connection(false))
+                    }
+                    "models" => Ok(CodexUpdate::Models(
+                        crate::codex::Codex::new(&app_dir, 15)?.models()?,
+                    )),
+                    _ => Ok(CodexUpdate::Connection(crate::codex::connected(&app_dir)?)),
+                }
+            })();
+            let _ = sender.send(result.map_err(|error| format!("{error:#}")));
+        });
+    }
+
+    fn codex_fields(&mut self, ui: &mut egui::Ui) {
+        if !self.codex_settings.checked && self.codex_settings.pending.is_none() {
+            self.codex_action("check");
+        }
+        ui.colored_label(egui::Color32::YELLOW, tr("ChatGPT sends document text, directory candidates and optional page images to OpenAI. Usage counts against your ChatGPT plan."));
+        ui.small(tr("Account actions apply immediately. Credentials are stored in Windows, not in portable configuration. No automatic cloud fallback."));
+        let busy = self.codex_settings.pending.is_some();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr(if self.codex_settings.connected == Some(true) {
+                "Connected to ChatGPT"
+            } else {
+                "Not connected to ChatGPT"
+            }));
+            if ui
+                .add_enabled(!busy, egui::Button::new(tr("Link OpenAI account…")))
+                .clicked()
+            {
+                self.codex_action("login");
+            }
+            if ui
+                .add_enabled(
+                    !busy && self.codex_settings.connected == Some(true),
+                    egui::Button::new(tr("Disconnect account")),
+                )
+                .clicked()
+            {
+                self.codex_action("disconnect");
+            }
+            if busy {
+                ui.spinner();
+            }
+            if self.codex_settings.signing_in && ui.button(tr("Cancel sign-in")).clicked() {
+                self.codex_settings.cancelled.store(true, Ordering::Release);
+            }
+        });
+        if self.codex_settings.signing_in {
+            ui.label(tr("Complete sign-in in your browser. Waiting for OpenAI…"));
+        }
+        if ui
+            .add_enabled(!busy, egui::Button::new(tr("Reload ChatGPT models")))
+            .clicked()
+        {
+            self.codex_action("check");
+        }
+        ui.small(tr("Blank task models use the analysis model; reasoning is configured separately for each task."));
+        let fallback = self.draft.codex.analysis.model.clone();
+        for (label, selection) in [
+            ("Analysis model", &mut self.draft.codex.analysis),
+            (
+                "Correction model (blank = analysis)",
+                &mut self.draft.codex.correction,
+            ),
+            ("Summary model", &mut self.draft.codex.summary),
+            ("Question model", &mut self.draft.codex.question),
+        ] {
+            codex_model_selector(ui, label, selection, &fallback, &self.codex_settings.models);
+        }
+        ui.small(tr("Codex does not provide embeddings. Directory retrieval uses local lexical matching; saved Ollama embedding settings are retained."));
+        ui.horizontal(|ui| {
+            ui.label(tr("Request timeout (seconds)"));
+            ui.add(egui::DragValue::new(&mut self.draft.codex.timeout_seconds).range(1..=86400));
+        });
+        ui.horizontal(|ui| {
+            ui.label(tr("Model context tokens"));
+            ui.add(
+                egui::DragValue::new(&mut self.draft.codex.context_tokens).range(2048..=1_048_576),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(tr("Output validation retries"));
+            ui.add(egui::DragValue::new(&mut self.draft.codex.retries).range(0..=8));
         });
     }
 
@@ -2807,7 +2969,7 @@ impl App {
         egui::Window::new(tr(if setup { "Welcome to ScanPilot — setup required" } else { "Settings" }))
             .open(&mut open).resizable(true).default_width(850.0).default_height(680.0).show(ctx, |ui| {
                 if setup {
-                    ui.colored_label(egui::Color32::YELLOW, tr("Monitoring is gated until setup is completed. Choose an inbox, archive roots and an installed Ollama model."));
+                    ui.colored_label(egui::Color32::YELLOW, tr("Monitoring is gated until setup is completed. Choose an inbox, archive roots and an analysis model."));
                 }
                 ui.horizontal(|ui| {
                     if ui.selectable_label(!self.raw_editor, tr("Categorized settings")).clicked() && self.raw_editor {
@@ -2826,7 +2988,7 @@ impl App {
                     if self.raw_editor {
                         ui.add(egui::TextEdit::multiline(&mut self.raw_config).code_editor().desired_width(f32::INFINITY).desired_rows(27));
                     } else {
-                        let categories = ["General", "Ollama", "Directories", "Naming", "OCR & Text Processing", "Notifications", "Indexing", "Advanced", "Prompts"];
+                        let categories = ["General", "LLM provider", "Directories", "Naming", "OCR & Text Processing", "Notifications", "Indexing", "Advanced", "Prompts"];
                         ui.horizontal_wrapped(|ui| {
                             for (index, category) in categories.iter().enumerate() {
                                 ui.selectable_value(&mut self.settings_category, index, tr(category));
@@ -2863,7 +3025,10 @@ impl App {
                         Ok(mut config) => {
                             config.general.setup_complete = true;
                             match config.validate() {
-                                Ok(()) if config.inbox.path.is_dir() && !config.archive.roots.is_empty() && !config.ollama.analysis_model.trim().is_empty() => {
+                                Ok(()) if config.provider == LlmProvider::Codex && self.codex_settings.connected != Some(true) => {
+                                    self.errors.push(tr("Link your OpenAI account before saving ChatGPT settings.").into());
+                                }
+                                Ok(()) if config.inbox.path.is_dir() && !config.archive.roots.is_empty() && !config.analysis_model().trim().is_empty() => {
                                     config_to_save = Some(config);
                                 }
                                 Ok(()) => self.errors.push("Select an existing inbox, at least one archive root, and an analysis model.".into()),
@@ -2885,12 +3050,31 @@ impl App {
                 "Configuration submitted; worker will report validation/save errors.".into();
         } else if !open || cancel {
             self.settings = false;
+            self.codex_settings.cancelled.store(true, Ordering::Release);
         }
     }
 
     fn settings_fields(&mut self, ui: &mut egui::Ui) {
         match self.settings_category {
             1 => {
+                ui.horizontal(|ui| {
+                    ui.label(tr("LLM provider"));
+                    ui.selectable_value(
+                        &mut self.draft.provider,
+                        LlmProvider::Local,
+                        tr("Local LLM"),
+                    );
+                    ui.selectable_value(
+                        &mut self.draft.provider,
+                        LlmProvider::Codex,
+                        "ChatGPT/Codex",
+                    );
+                });
+                ui.separator();
+                if self.draft.provider == LlmProvider::Codex {
+                    self.codex_fields(ui);
+                    return;
+                }
                 ui.label(tr("Ollama base URL")).on_hover_text(tr(
                     "Local or private LAN Ollama server, including port. No cloud endpoints.",
                 ));
@@ -3831,6 +4015,70 @@ fn model_selector(ui: &mut egui::Ui, label: &str, value: &mut String, models: &[
         .on_hover_text(help);
 }
 
+fn codex_model_selector(
+    ui: &mut egui::Ui,
+    label: &str,
+    selection: &mut ModelSelection,
+    fallback: &str,
+    models: &[crate::codex::CodexModel],
+) {
+    ui.push_id(("codex", label), |ui| {
+        let previous = selection.model.clone();
+        let names = models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect::<Vec<_>>();
+        model_selector(ui, label, &mut selection.model, &names);
+        let effective = if selection.model.is_empty() {
+            fallback
+        } else {
+            &selection.model
+        };
+        let model = models.iter().find(|model| model.id == effective);
+        if previous != selection.model
+            && let Some(model) = model
+            && !model.reasoning.is_empty()
+            && !model.reasoning.contains(&selection.reasoning)
+        {
+            selection.reasoning = model
+                .reasoning
+                .iter()
+                .find(|effort| *effort == "medium")
+                .unwrap_or(&model.reasoning[0])
+                .clone();
+        }
+        ui.horizontal(|ui| {
+            ui.label(tr("Reasoning level"));
+            if let Some(model) = model {
+                if model.reasoning.is_empty() {
+                    ui.label(tr("No configurable reasoning"));
+                } else {
+                    egui::ComboBox::from_id_salt("reasoning")
+                        .selected_text(&selection.reasoning)
+                        .show_ui(ui, |ui| {
+                            for effort in &model.reasoning {
+                                ui.selectable_value(
+                                    &mut selection.reasoning,
+                                    effort.clone(),
+                                    effort,
+                                );
+                            }
+                        });
+                    if !model.reasoning.contains(&selection.reasoning) {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            tr("Select a supported reasoning level."),
+                        );
+                    }
+                }
+            } else {
+                ui.label(&selection.reasoning);
+                ui.small(tr("Load models to select supported reasoning levels."));
+            }
+        });
+    });
+}
+
 fn edit_toml(ui: &mut egui::Ui, value: &mut toml::Value, id: &str) {
     match value {
         toml::Value::Table(table) => {
@@ -3973,6 +4221,7 @@ mod tests {
             errors: vec![],
             models: vec!["local:latest".into()],
             model_discovery: None,
+            codex_settings: CodexSettings::default(),
             settings: false,
             about: false,
             raw_editor: false,
@@ -5717,9 +5966,100 @@ mod tests {
     }
 
     #[test]
+    fn codex_settings_are_bilingual_provider_specific_and_preserve_local_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        app.settings_category = 1;
+        app.draft.ollama.analysis_model = "retained-local".into();
+        app.draft.provider = LlmProvider::Codex;
+        app.draft.codex.analysis.model = "account-model".into();
+        app.codex_settings.checked = true;
+        app.codex_settings.connected = Some(true);
+        app.codex_settings.models = vec![crate::codex::CodexModel {
+            id: "account-model".into(),
+            reasoning: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+            vision: true,
+        }];
+        let ctx = egui::Context::default();
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 1200.0),
+            )),
+            ..Default::default()
+        };
+        for language in ["de", "en"] {
+            set_language(language);
+            let texts = rendered_text(ctx.run(raw(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.settings_fields(ui));
+            }));
+            for label in [
+                "Local LLM",
+                "Connected to ChatGPT",
+                "Link OpenAI account…",
+                "Disconnect account",
+                "Analysis model",
+                "Summary model",
+                "Question model",
+                "Correction model (blank = analysis)",
+            ] {
+                assert!(
+                    texts.iter().any(|text| text == tr(label)),
+                    "Missing Codex control: {label}"
+                );
+            }
+            assert_eq!(
+                texts
+                    .iter()
+                    .filter(|text| *text == tr("Reasoning level"))
+                    .count(),
+                4
+            );
+            assert!(
+                !texts.iter().any(|text| text == tr("Ollama base URL")
+                    || text == tr("Embedding model (optional)"))
+            );
+        }
+        app.draft.codex.question.reasoning = "max".into();
+        app.draft.provider = LlmProvider::Local;
+        let texts = rendered_text(ctx.run(raw(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.settings_fields(ui));
+        }));
+        assert!(texts.iter().any(|text| text == tr("Ollama base URL")));
+        assert!(!texts.iter().any(|text| text == tr("Link OpenAI account…")));
+        assert_eq!(app.draft.ollama.analysis_model, "retained-local");
+        assert_eq!(app.draft.codex.question.reasoning, "max");
+        set_language("de");
+    }
+
+    #[test]
+    fn codex_model_results_never_overwrite_local_model_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        let (sender, receiver) = mpsc::channel();
+        app.codex_settings.pending = Some(receiver);
+        sender
+            .send(Ok(CodexUpdate::Models(vec![crate::codex::CodexModel {
+                id: "cloud-model".into(),
+                reasoning: vec!["high".into()],
+                vision: false,
+            }])))
+            .unwrap();
+        app.drain(&egui::Context::default());
+        assert_eq!(app.models, vec!["local:latest"]);
+        assert_eq!(app.codex_settings.models[0].id, "cloud-model");
+        assert_eq!(app.codex_settings.connected, Some(true));
+        assert!(app.codex_settings.pending.is_none());
+    }
+
+    #[test]
     fn all_visible_config_fields_have_bilingual_labels_and_explanations() {
         let value = toml::Value::try_from(Config::default()).unwrap();
         for (section, value) in value.as_table().unwrap() {
+            // Codex has a specialized editor covered by its own provider UI test.
+            if section == "codex" {
+                continue;
+            }
             let Some(table) = value.as_table() else {
                 continue;
             };

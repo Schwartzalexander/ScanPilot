@@ -1,4 +1,5 @@
 schema_version = 1
+provider = "local"
 
 [general]
 autostart = false
@@ -68,3 +69,24 @@ reconcile_seconds = 30
 max_retries = 5
 log_level = "info"
 log_retention_days = 14
+
+[codex]
+timeout_seconds = 180
+context_tokens = 30000
+retries = 2
+
+[codex.analysis]
+model = ""
+reasoning = "medium"
+
+[codex.correction]
+model = ""
+reasoning = "medium"
+
+[codex.summary]
+model = ""
+reasoning = "medium"
+
+[codex.question]
+model = ""
+reasoning = "medium"

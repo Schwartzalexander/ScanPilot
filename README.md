@@ -1,7 +1,7 @@
 # ScanPilot
 
 A portable, local-first Windows PDF inbox assistant built with Rust and egui.
-Fresh Tesseract OCR and local Ollama analysis turn scanner filenames into readable
+Fresh Tesseract OCR and local Ollama or optional ChatGPT/Codex analysis turn scanner filenames into readable
 document names. Archive filing always requires your approval.
 
 ## Build and deployment
@@ -10,7 +10,8 @@ Prerequisites for building: Windows 10/11 x64, stable Rust MSVC, Visual Studio C
 build tools, PowerShell, 7-Zip for runtime preparation, and internet access to obtain
 the redistributable runtime.
 The deployed application requires no administrator rights, installer or system
-Python installation. Ollama must be installed locally or available on a trusted LAN.
+Python installation. Local mode needs Ollama locally or on a trusted LAN.
+ChatGPT/Codex mode instead needs an eligible OpenAI account and an internet connection.
 
 ```powershell
 .\scripts\prepare-runtime.ps1
@@ -31,7 +32,7 @@ exit safely first if you want to avoid that interruption.
 
 ## First launch
 
-1. Open `scanpilot.exe` and confirm the inbox, installed Ollama model and OCR
+1. Open `scanpilot.exe` and confirm the inbox, selected LLM provider/model and OCR
    languages in Settings. Archive roots are never invented.
 2. Add one or more local archive roots. Only directory paths are indexed for filing.
 3. Test the connection and use a synthetic/sample PDF in non-destructive test mode.
@@ -77,7 +78,7 @@ paused; click it again to resume.
 - OCR runs on every page, including PDFs with an existing text layer.
 - Optional LLM correction can change digits and amounts; compare with the visible scan.
   When enabled and supported by the correction model, rendered page images are also
-  supplied locally as evidence. Text-only models are never described as visually
+   supplied to the selected provider as evidence. Text-only models are never described as visually
   verifying a scan.
 - Correction responses are matched by stable page/line IDs; harmless reordering
   is accepted. Dense pages use bounded line batches. If correction still fails,
@@ -106,7 +107,7 @@ Right-click a document in the inbox **or History**:
   Each has a copy button above its selectable text. Missing detailed summaries for
   older profiles are generated on demand from saved OCR, without reopening the PDF.
 - **Fragen stellen** opens a separate document chat window. Questions and answers
-  are saved per document. The configured local Ollama receives stored corrected
+   are saved per document. The selected provider receives stored corrected
   OCR (or fresh OCR), summary and bounded conversation context. Long documents use
   relevant excerpts; the answer explicitly discloses partial context.
 - **Werte kopieren** groups recognized values into URL, email, postal address,
@@ -145,6 +146,33 @@ the configured local manifest directory. Local discovery does not configure the
 Ollama server: it must use the same model directory to serve those models. Empty
 summary/question/correction selections use the analysis model for compatibility.
 
+### ChatGPT/Codex instead of a local LLM
+
+In **Settings → LLM provider**, choose **ChatGPT/Codex**, then **Link OpenAI account**.
+The browser opens OpenAI's sign-in page; after authorization ScanPilot shows
+**Connected to ChatGPT** and loads models available to that account. No API key or
+OpenCode/Codex installation is required. A plan with Codex access is required;
+requests count against its usage limits.
+
+Choose a model and one of its advertised reasoning levels separately for
+analysis/filing, OCR correction, summaries and document questions. Blank task
+models use the analysis model but retain their own reasoning level. Reload models
+to pick up availability changes. Codex does not expose embeddings; this mode uses
+local lexical folder retrieval even if local embedding settings were retained.
+
+**Privacy:** selecting Codex authorizes sending task document text, summary/chat
+context, shortlisted archive directory paths and (if enabled/supported) rendered
+page images to OpenAI. OCR itself remains local. There is no automatic cloud
+fallback in local mode, and no local fallback on cloud failures.
+
+Sign-in/disconnect actions apply immediately, independently of saving the settings
+dialog. Only ScanPilot's profile-specific refresh token is saved in Windows
+Credential Manager; access tokens remain in memory. OpenCode and Codex accounts
+are neither read nor changed. Copying a portable profile to another computer or
+Windows user requires signing in again. Disconnect removes ScanPilot's locally
+saved credentials; it does not revoke other applications' sessions. Browser sign-in
+requires free loopback port 1455 or 1457 and expires after five minutes.
+
 The native PDF preview renders at display-aware resolution. Selectable OCR follows
 the scan's page coordinates; copied text reflects OCR and may contain recognition
 errors. Acrobat is not embedded; **Open PDF** opens the default external viewer.
@@ -153,6 +181,8 @@ Important keys:
 
 | Section | Settings |
 |---|---|
+| top level | `provider`: `local` (default) or `codex` |
+| `codex` | `timeout_seconds`, `context_tokens`, `retries`; `analysis`, `correction`, `summary`, `question` each have `model` and `reasoning` |
 | `general` | `setup_complete`, `autostart`, `start_minimized`, `close_to_tray`, `minimize_to_tray`, `theme` |
 | `inbox` | absolute `path`, `process_existing`, `recursive`, `settle_seconds` |
 | `archive` | `roots`, `excluded_paths`, `candidate_limit`, `refresh_seconds`, `allow_new_directory_suggestions`, `hash_scan_enabled` |

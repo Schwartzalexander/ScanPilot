@@ -5,6 +5,74 @@ pub fn set_language(language: &str) {
 }
 pub fn tr(text: &str) -> &str {
     let pair = match text {
+        "LLM provider" => ("KI-Anbieter", "LLM provider"),
+        "Link your OpenAI account before saving ChatGPT settings." => (
+            "Bitte vor dem Speichern der ChatGPT-Einstellungen deinen OpenAI-Account verknüpfen.",
+            "Link your OpenAI account before saving ChatGPT settings.",
+        ),
+        "Local LLM" => ("Lokales LLM", "Local LLM"),
+        "Connected to ChatGPT" => ("Mit ChatGPT verbunden", "Connected to ChatGPT"),
+        "Not connected to ChatGPT" => ("Nicht mit ChatGPT verbunden", "Not connected to ChatGPT"),
+        "Link OpenAI account…" => ("OpenAI-Account verknüpfen…", "Link OpenAI account…"),
+        "Disconnect account" => ("Account trennen", "Disconnect account"),
+        "Cancel sign-in" => ("Anmeldung abbrechen", "Cancel sign-in"),
+        "Reload ChatGPT models" => ("ChatGPT-Modelle neu laden", "Reload ChatGPT models"),
+        "Complete sign-in in your browser. Waiting for OpenAI…" => (
+            "Bitte im Browser anmelden. Warte auf OpenAI…",
+            "Complete sign-in in your browser. Waiting for OpenAI…",
+        ),
+        "Reasoning level" => ("Reasoning-Stufe", "Reasoning level"),
+        "No configurable reasoning" => (
+            "Keine einstellbare Reasoning-Stufe",
+            "No configurable reasoning",
+        ),
+        "Select a supported reasoning level." => (
+            "Bitte eine unterstützte Reasoning-Stufe wählen.",
+            "Select a supported reasoning level.",
+        ),
+        "Load models to select supported reasoning levels." => (
+            "Modelle laden, um unterstützte Reasoning-Stufen auszuwählen.",
+            "Load models to select supported reasoning levels.",
+        ),
+        "Request timeout (seconds)" => (
+            "Zeitlimit pro Anfrage (Sekunden)",
+            "Request timeout (seconds)",
+        ),
+        "Model context tokens" => ("Modellkontext (Tokens)", "Model context tokens"),
+        "Output validation retries" => (
+            "Wiederholungen bei ungültiger Ausgabe",
+            "Output validation retries",
+        ),
+        "ChatGPT sends document text, directory candidates and optional page images to OpenAI. Usage counts against your ChatGPT plan." => {
+            (
+                "ChatGPT sendet Dokumenttexte, vorgeschlagene Verzeichnispfade und optional Seitenbilder an OpenAI. Die Nutzung zählt gegen die Limits deines ChatGPT-Tarifs.",
+                "ChatGPT sends document text, directory candidates and optional page images to OpenAI. Usage counts against your ChatGPT plan.",
+            )
+        }
+        "Account actions apply immediately. Credentials are stored in Windows, not in portable configuration. No automatic cloud fallback." => {
+            (
+                "Account-Aktionen gelten sofort. Zugangsdaten werden in Windows gespeichert, nicht in der portablen Konfiguration. Kein automatischer Cloud-Fallback.",
+                "Account actions apply immediately. Credentials are stored in Windows, not in portable configuration. No automatic cloud fallback.",
+            )
+        }
+        "Blank task models use the analysis model; reasoning is configured separately for each task." => {
+            (
+                "Leere Aufgabenmodelle verwenden das Analysemodell; die Reasoning-Stufe wird je Aufgabe separat festgelegt.",
+                "Blank task models use the analysis model; reasoning is configured separately for each task.",
+            )
+        }
+        "Codex does not provide embeddings. Directory retrieval uses local lexical matching; saved Ollama embedding settings are retained." => {
+            (
+                "Codex bietet keine Embeddings. Die Verzeichnissuche verwendet lokalen Textabgleich; gespeicherte Ollama-Embedding-Einstellungen bleiben erhalten.",
+                "Codex does not provide embeddings. Directory retrieval uses local lexical matching; saved Ollama embedding settings are retained.",
+            )
+        }
+        "Monitoring is gated until setup is completed. Choose an inbox, archive roots and an analysis model." => {
+            (
+                "Die Überwachung startet erst nach der Einrichtung. Bitte Posteingang, Archivverzeichnisse und ein Analysemodell auswählen.",
+                "Monitoring is gated until setup is completed. Choose an inbox, archive roots and an analysis model.",
+            )
+        }
         "File" => ("Datei", "File"),
         "Settings" => ("Einstellungen", "Settings"),
         "Exit" => ("Beenden", "Exit"),

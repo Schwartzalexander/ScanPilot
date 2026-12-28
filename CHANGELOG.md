@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.0 — Optional ChatGPT/Codex provider
+
+- Switch between unchanged local Ollama processing and an explicitly selected ChatGPT account.
+- Link accounts through browser OAuth with PKCE/state, cancellable loopback callback, token refresh and Windows credential storage; disconnect without changing OpenCode/Codex credentials.
+- Load available account models and supported reasoning levels; configure analysis/filing, OCR correction, summaries and questions independently.
+- Reuse existing bounded prompts, vision correction and strict output/identity validation. No automatic cloud fallback; Codex uses lexical directory retrieval instead of local embeddings.
+- Retain local configuration and existing profiles, and disclose which document data is sent to OpenAI.
+
 ## 0.9.1 — Balanced title-bar sizing
 
 - Enlarge title-bar text to 18 points and align navigation, pause and window buttons at a shared compact 26-point height.

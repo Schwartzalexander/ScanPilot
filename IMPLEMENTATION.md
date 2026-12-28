@@ -1,5 +1,29 @@
 # ScanPilot implementation ledger
 
+## 0.10.0 optional ChatGPT/Codex provider
+
+- Explicit local/Codex selection retains existing Ollama settings and defaults old profiles to local.
+- Shared document tasks use the selected transport for correction/vision, metadata/filing,
+  summaries, questions and non-destructive GUI/CLI tests.
+- Browser OAuth uses PKCE/state, registered loopback ports, cancellation and timeout.
+  ScanPilot-specific Windows credentials store only the refresh token. Token rotation
+  and disconnect are serialized; OpenCode/Codex auth stores are untouched.
+- Account model discovery supplies current model IDs, image capabilities and per-model
+  reasoning levels. Separate task choices round-trip in config without credentials.
+- Codex Responses requests are stateless, tool-free and zstd-compressed; only completed
+  responses pass through existing strict document/line/directory validation.
+- Privacy notices explain cloud inputs, plan usage and lexical folder retrieval without
+  embeddings. Local mode never automatically falls back to the cloud.
+- Verification: 186 automated tests passed (7 opt-in tests skipped in the normal run),
+  strict Clippy and release build passed. The Windows Credential Manager opt-in test
+  separately passed using synthetic credentials in two temporary profiles, including
+  persistence/isolation/disconnect/cache clearing and cleanup.
+- OAuth parameters/state, synthetic token-refresh/model/SSE HTTP pipeline, compression,
+  per-task choices, provider isolation and bilingual egui controls are covered.
+- No real OpenAI sign-in or live Codex generation, and no manual native GUI verification
+  are claimed. No user PDFs or live profiles were used. This change builds the release
+  executable but does not deploy over the user's running portable installation.
+
 ## 0.2.2 hidden-window activation fix
 - [x] Diagnose the live root window: hidden, not minimized or off-screen.
 - [x] Temporarily restore the existing window without terminating the process or resetting state.
