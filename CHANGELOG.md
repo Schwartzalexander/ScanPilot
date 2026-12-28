@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.1 — Deliver chat results independently of the main window
+
+- Fix completed answers and status updates remaining invisible while the main window is occluded, minimized or hidden in the tray.
+- Deliver chat events directly to document-window state on a dedicated event thread and wake the affected viewport immediately.
+- Preserve ordered delivery and normal main-window events without waiting for the root repaint/polling loop.
+
 ## 0.11.0 — Responsive document questions
 
 - Allow submitting questions immediately while saved conversation history loads.

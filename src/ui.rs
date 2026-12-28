@@ -170,6 +170,80 @@ impl ChatWindow {
     }
 }
 
+type ChatWindows = Arc<Mutex<HashMap<String, Arc<Mutex<ChatWindow>>>>>;
+
+/// Child viewports keep repainting while the root is occluded/minimized.
+/// Apply their engine events independently of App::update so a completed answer
+/// cannot sit in the root's unconsumed queue indefinitely.
+fn apply_chat_event(windows: &ChatWindows, event: Event) -> Option<String> {
+    let id = match &event {
+        Event::ChatLoaded { id, .. }
+        | Event::ChatStatus { id, .. }
+        | Event::ChatUpdated { id, .. } => id.clone(),
+        _ => return None,
+    };
+    let window = windows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned();
+    if let Some(window) = window {
+        let mut state = window.lock().unwrap_or_else(|e| e.into_inner());
+        match event {
+            Event::ChatLoaded {
+                messages, error, ..
+            } => state.loaded(messages, error),
+            Event::ChatStatus { status, .. } => state.status = status.into(),
+            Event::ChatUpdated {
+                messages,
+                busy,
+                error,
+                ..
+            } => state.updated(messages, busy, error),
+            _ => unreachable!(),
+        }
+    }
+    Some(id)
+}
+
+fn route_chat_events(
+    engine: EngineHandle,
+    windows: ChatWindows,
+    ctx: egui::Context,
+) -> EngineHandle {
+    let (forward, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("scanpilot-ui-events".into())
+        .spawn(move || {
+            for event in engine.receiver {
+                match event {
+                    event @ (Event::ChatLoaded { .. }
+                    | Event::ChatStatus { .. }
+                    | Event::ChatUpdated { .. }) => {
+                        if let Some(id) = apply_chat_event(&windows, event) {
+                            ctx.request_repaint_of(document_window_id("chat", &id));
+                        }
+                    }
+                    other => {
+                        let finished = matches!(other, Event::Finished);
+                        if forward.send(other).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        if finished {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .expect("Start UI event delivery");
+    EngineHandle {
+        sender: engine.sender,
+        receiver,
+    }
+}
+
 fn document_window_id(kind: &str, id: &str) -> egui::ViewportId {
     egui::ViewportId::from_hash_of(("document", kind, id))
 }
@@ -447,7 +521,7 @@ struct App {
     screenshot_requested: bool,
     summary_windows: HashMap<String, Arc<Mutex<SummaryWindow>>>,
     metadata_windows: HashMap<String, Arc<Mutex<MetadataWindow>>>,
-    chat_windows: HashMap<String, Arc<Mutex<ChatWindow>>>,
+    chat_windows: ChatWindows,
     windows_stopping: Arc<AtomicBool>,
     startup_windows: StartupWindows,
     ocr_dialog: Option<Document>,
@@ -500,6 +574,8 @@ impl App {
                 .unwrap_or(fallback)
         };
         let settings = !config.general.setup_complete;
+        let chat_windows = ChatWindows::default();
+        let engine = route_chat_events(engine, chat_windows.clone(), cc.egui_ctx.clone());
         Self {
             raw_config: toml::to_string_pretty(&config).unwrap_or_default(),
             draft: config.clone(),
@@ -571,7 +647,7 @@ impl App {
             screenshot_requested: false,
             summary_windows: HashMap::new(),
             metadata_windows: HashMap::new(),
-            chat_windows: HashMap::new(),
+            chat_windows,
             windows_stopping: Arc::new(AtomicBool::new(false)),
             startup_windows,
             ocr_dialog: None,
@@ -687,6 +763,8 @@ impl App {
                         }
                     }
                     self.chat_windows
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
                         .retain(|id, _| self.documents.iter().any(|d| &d.id == id));
                     self.ocr_retry_state
                         .retain(|id, _| self.documents.iter().any(|d| &d.id == id));
@@ -786,36 +864,10 @@ impl App {
                     self.preview_key = None;
                     self.view = View::Test;
                 }
-                Event::ChatLoaded {
-                    id,
-                    messages,
-                    error,
-                } => {
-                    if let Some(window) = self.chat_windows.get(&id) {
-                        window
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .loaded(messages, error);
-                        ctx.request_repaint_of(document_window_id("chat", &id));
-                    }
-                }
-                Event::ChatStatus { id, status } => {
-                    if let Some(window) = self.chat_windows.get(&id) {
-                        window.lock().unwrap_or_else(|e| e.into_inner()).status = status.into();
-                        ctx.request_repaint_of(document_window_id("chat", &id));
-                    }
-                }
-                Event::ChatUpdated {
-                    id,
-                    messages,
-                    busy,
-                    error,
-                } => {
-                    if let Some(window) = self.chat_windows.get(&id) {
-                        window
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .updated(messages, busy, error);
+                event @ (Event::ChatLoaded { .. }
+                | Event::ChatStatus { .. }
+                | Event::ChatUpdated { .. }) => {
+                    if let Some(id) = apply_chat_event(&self.chat_windows, event) {
                         ctx.request_repaint_of(document_window_id("chat", &id));
                     }
                 }
@@ -1342,7 +1394,13 @@ impl App {
         if self.exit_started {
             return;
         }
-        let window = self.chat_windows.entry(doc.id.clone()).or_default().clone();
+        let window = self
+            .chat_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(doc.id.clone())
+            .or_default()
+            .clone();
         let mut state = window.lock().unwrap_or_else(|error| error.into_inner());
         if !state.open {
             state.open = true;
@@ -1620,7 +1678,12 @@ impl App {
                 },
             );
         }
-        for (id, shared) in &self.chat_windows {
+        let chat_windows = self
+            .chat_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for (id, shared) in &chat_windows {
             let language = language.clone();
             let state = shared.lock().unwrap_or_else(|error| error.into_inner());
             if !state.open {
@@ -4318,7 +4381,7 @@ mod tests {
             screenshot_requested: false,
             summary_windows: HashMap::new(),
             metadata_windows: HashMap::new(),
-            chat_windows: HashMap::new(),
+            chat_windows: ChatWindows::default(),
             windows_stopping: Arc::new(AtomicBool::new(false)),
             startup_windows: StartupWindows::default(),
             ocr_dialog: None,
@@ -6447,6 +6510,116 @@ mod tests {
         state.updated(vec![], false, None);
         assert!(state.input.is_empty());
         assert!(state.started.is_none());
+    }
+
+    #[test]
+    fn chat_events_update_and_repaint_child_without_any_root_event_processing() {
+        let windows = ChatWindows::default();
+        let state = Arc::new(Mutex::new(ChatWindow {
+            open: true,
+            busy: true,
+            loading: true,
+            input: "Who sent it?".into(),
+            submitted: Some("Who sent it?".into()),
+            started: Some(Instant::now()),
+            ..Default::default()
+        }));
+        windows
+            .lock()
+            .unwrap()
+            .insert("document".into(), state.clone());
+        let ctx = egui::Context::default();
+        let (repainted, repaints) = mpsc::channel();
+        ctx.set_request_repaint_callback(move |info| {
+            let _ = repainted.send(info.viewport_id);
+        });
+        let (commands, _command_rx) = mpsc::channel();
+        let (events, receiver) = mpsc::channel();
+        let handle = route_chat_events(
+            EngineHandle {
+                sender: commands,
+                receiver,
+            },
+            windows,
+            ctx,
+        );
+        let viewport = document_window_id("chat", "document");
+
+        events
+            .send(Event::ChatLoaded {
+                id: "document".into(),
+                messages: vec![],
+                error: None,
+            })
+            .unwrap();
+        assert_eq!(
+            repaints.recv_timeout(Duration::from_secs(2)).unwrap(),
+            viewport
+        );
+        assert!(!state.lock().unwrap().loading);
+        assert!(state.lock().unwrap().busy);
+
+        events
+            .send(Event::ChatStatus {
+                id: "document".into(),
+                status: "Saving answer…",
+            })
+            .unwrap();
+        // egui coalesces repaint requests until the viewport renders a frame.
+        // An ordered forwarded event provides a deterministic delivery barrier.
+        events
+            .send(Event::Status("Phase delivered".into()))
+            .unwrap();
+        assert!(
+            matches!(handle.receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Status(status) if status == "Phase delivered")
+        );
+        assert_eq!(state.lock().unwrap().status, "Saving answer…");
+
+        events
+            .send(Event::ChatUpdated {
+                id: "document".into(),
+                messages: vec![ChatMessage {
+                    id: "answer".into(),
+                    document_id: "document".into(),
+                    role: "assistant".into(),
+                    content: "Synthetic sender (page 1).".into(),
+                    created_at: "2026-12-28".into(),
+                }],
+                busy: false,
+                error: None,
+            })
+            .unwrap();
+        events
+            .send(Event::Status("Answer delivered".into()))
+            .unwrap();
+        assert!(
+            matches!(handle.receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Status(status) if status == "Answer delivered")
+        );
+        {
+            let state = state.lock().unwrap();
+            assert!(!state.busy);
+            assert!(state.input.is_empty());
+            assert!(state.started.is_none());
+            assert_eq!(state.messages[0].content, "Synthetic sender (page 1).");
+        }
+        // No root drain/update has run. Non-chat events must still be forwarded.
+        events
+            .send(Event::Status("Main-window event".into()))
+            .unwrap();
+        events.send(Event::Finished).unwrap();
+        assert!(
+            matches!(handle.receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Status(status) if status == "Main-window event")
+        );
+        assert!(matches!(
+            handle
+                .receiver
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap(),
+            Event::Finished
+        ));
     }
 
     #[test]
