@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.1 — User-confirmed ChatGPT/Codex release
+
+- Record the user's successful functional test of the ChatGPT/Codex integration.
+- Bump the package/release version; no functional changes.
+
 ## 0.10.0 — Optional ChatGPT/Codex provider
 
 - Switch between unchanged local Ollama processing and an explicitly selected ChatGPT account.

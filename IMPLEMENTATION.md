@@ -1,5 +1,12 @@
 # ScanPilot implementation ledger
 
+## 0.10.1 release confirmation
+
+- The user confirmed that the ChatGPT/Codex integration works.
+- This is user-reported functional verification, not an additional agent-performed
+  live sign-in or manual GUI test.
+- Package version increased to 0.10.1 without functional changes.
+
 ## 0.10.0 optional ChatGPT/Codex provider
 
 - Explicit local/Codex selection retains existing Ollama settings and defaults old profiles to local.
