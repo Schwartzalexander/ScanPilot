@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.2 — Automated portable releases
+
+- Add a PowerShell release script that builds, verifies, packages and publishes the portable Windows ZIP to GitHub Releases.
+- Include the offline-vendored Rust source and required runtime/license files while excluding local application profiles and state.
+
 ## 0.10.1 — User-confirmed ChatGPT/Codex release
 
 - Record the user's successful functional test of the ChatGPT/Codex integration.
