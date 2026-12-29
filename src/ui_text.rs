@@ -466,6 +466,10 @@ pub fn tr(text: &str) -> &str {
         ),
         "Saving answer…" => ("Antwort wird gespeichert…", "Saving answer…"),
         "Frage zum Dokument…" => ("Frage zum Dokument…", "Question about this document…"),
+        "Strg+Enter sendet die Frage" => (
+            "Strg+Enter sendet die Frage",
+            "Ctrl+Enter sends the question",
+        ),
         "Senden" => ("Senden", "Send"),
         "Sie" => ("Sie", "You"),
         "Assistent" => ("Assistent", "Assistant"),

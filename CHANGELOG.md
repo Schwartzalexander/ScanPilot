@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.3 — Keyboard shortcut for document questions
+
+- Send the current question with Ctrl+Enter and keep ordinary Enter available for multiline text.
+- Show the shortcut beside the question field.
+
 ## 0.11.2 — Windows PowerShell release compatibility
 
 - Handle GitHub CLI's expected “release not found” stderr as a normal release-creation check under Windows PowerShell 5.1.

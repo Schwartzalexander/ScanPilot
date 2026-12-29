@@ -244,6 +244,32 @@ fn route_chat_events(
     }
 }
 
+fn send_chat_question(
+    state: &mut ChatWindow,
+    sender: &mpsc::Sender<Command>,
+    id: &str,
+    stopping: bool,
+) -> bool {
+    if stopping || state.busy || state.input.trim().is_empty() {
+        return false;
+    }
+    let question = state.input.clone();
+    match sender.send(Command::AskQuestion {
+        id: id.into(),
+        question: question.clone(),
+    }) {
+        Ok(()) => {
+            state.busy = true;
+            state.started = Some(Instant::now());
+            state.status = "Question submitted — preparing context…".into();
+            state.error = None;
+            state.submitted = Some(question);
+        }
+        Err(_) => state.error = Some("Hintergrundprozess ist nicht mehr verfügbar.".into()),
+    }
+    true
+}
+
 fn document_window_id(kind: &str, id: &str) -> egui::ViewportId {
     egui::ViewportId::from_hash_of(("document", kind, id))
 }
@@ -1737,19 +1763,15 @@ impl App {
                         }
                         ui.add(egui::TextEdit::multiline(&mut state.input)
                             .hint_text(tr("Frage zum Dokument…")).desired_rows(3).desired_width(f32::INFINITY));
+                        ui.small(tr("Strg+Enter sendet die Frage"));
                         let can_send = !stopping && !state.busy && !state.input.trim().is_empty();
-                        if ui.add_enabled(can_send, egui::Button::new(tr("Senden"))).clicked() {
-                            let question = state.input.clone();
-                            match sender.send(Command::AskQuestion { id: id.clone(), question: question.clone() }) {
-                                Ok(()) => {
-                                    state.busy = true;
-                                    state.started = Some(Instant::now());
-                                    state.status = "Question submitted — preparing context…".into();
-                                    state.error = None;
-                                    state.submitted = Some(question);
-                                }
-                                Err(_) => state.error = Some("Hintergrundprozess ist nicht mehr verfügbar.".into()),
-                            }
+                        let shortcut = ui.input_mut(|input| {
+                            let modifiers = input.modifiers;
+                            modifiers.ctrl && input.consume_key(modifiers, egui::Key::Enter)
+                        });
+                        let clicked = ui.add_enabled(can_send, egui::Button::new(tr("Senden"))).clicked();
+                        if can_send && (clicked || shortcut) {
+                            send_chat_question(&mut state, &sender, &id, stopping);
                             ctx.request_repaint_of(egui::ViewportId::ROOT);
                         }
                         if stopping { ui.label(tr("Anwendung wird beendet – keine weiteren Fragen möglich.")); }
@@ -6510,6 +6532,32 @@ mod tests {
         state.updated(vec![], false, None);
         assert!(state.input.is_empty());
         assert!(state.started.is_none());
+    }
+
+    #[test]
+    fn ctrl_enter_submission_uses_the_same_guards_and_state_as_send_button() {
+        let (sender, receiver) = mpsc::channel();
+        let mut state = ChatWindow {
+            input: "  Wer ist der Absender?  ".into(),
+            ..Default::default()
+        };
+        assert!(send_chat_question(&mut state, &sender, "document", false));
+        assert!(state.busy);
+        assert_eq!(
+            state.submitted.as_deref(),
+            Some("  Wer ist der Absender?  ")
+        );
+        assert!(matches!(
+            receiver.recv().unwrap(),
+            Command::AskQuestion { id, question }
+                if id == "document" && question == "  Wer ist der Absender?  "
+        ));
+        assert!(!send_chat_question(&mut state, &sender, "document", false));
+
+        let mut state = ChatWindow::default();
+        assert!(!send_chat_question(&mut state, &sender, "document", false));
+        state.input = "Question".into();
+        assert!(!send_chat_question(&mut state, &sender, "document", true));
     }
 
     #[test]
