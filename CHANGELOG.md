@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.3 — Prevent PDF preview click-through
+
+- Restrict table-row selection and context menus to the visible interaction area so clicks in the PDF preview cannot activate clipped inbox or archive rows.
+- Add regression coverage for left/right preview clicks and visible-row selection in both tables.
+
 ## 0.14.2 — Release notes since 0.11.2
 
 - Add Ctrl+Enter to send document questions while keeping Enter available for multiline input.

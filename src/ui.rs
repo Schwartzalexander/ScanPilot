@@ -4087,8 +4087,10 @@ fn pointer_in_row(response: &egui::Response, button: egui::PointerButton) -> boo
             .flatten()
     });
     clicked.is_some_and(|p| {
+        // Rows outside the scroll viewport still have layout rectangles, but must
+        // not receive clicks on the preview or other panels on the same layer.
         response
-            .rect
+            .interact_rect
             .intersect(response.ctx.content_rect())
             .contains(p)
             && response.ctx.layer_id_at(p) == Some(response.layer_id)
@@ -5382,6 +5384,62 @@ mod tests {
             };
             assert_eq!(image.size, [size as usize, size as usize]);
             assert!(image.pixels.iter().any(|pixel| pixel.a() > 0));
+        }
+    }
+
+    #[test]
+    fn preview_clicks_do_not_select_clipped_rows_or_open_their_context_menus() {
+        set_language("en");
+        for history in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = test_app(dir.path().to_owned());
+            app.view = if history { View::History } else { View::Inbox };
+            for table in &mut app.tables {
+                table.sort = DocumentColumn::Original;
+                table.descending = false;
+            }
+            for index in 0..40 {
+                let path = dir.path().join(format!("Document-{index:02}.pdf"));
+                if !history {
+                    std::fs::write(&path, b"fixture").unwrap();
+                }
+                app.documents
+                    .push(Document::new(&path, format!("fixture-{index}")));
+            }
+            let document = app.documents[0].clone();
+            app.open_preview(&document);
+            let ctx = egui::Context::default();
+            let frame = |app: &mut App, events| {
+                ctx.run(raw_frame(1200.0, 900.0, events), |ctx| {
+                    app.document_view(ctx)
+                })
+            };
+            frame(&mut app, vec![]);
+            let output = frame(&mut app, vec![]);
+            let preview_y = text_position(&output, "PDF preview").y;
+            for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
+                for x in [100.0, 600.0, 1100.0] {
+                    let position = egui::pos2(x, preview_y + 160.0);
+                    assert!(position.y < 900.0);
+                    frame(&mut app, pointer_click(position, button));
+                    assert_eq!(
+                        app.focused.as_deref(),
+                        Some(document.id.as_str()),
+                        "Preview click at {position:?} must not focus a clipped table row"
+                    );
+                    assert!(!egui::Popup::is_any_open(&ctx));
+                }
+            }
+            // Visible row interaction must still work with the preview open.
+            let output = frame(&mut app, vec![]);
+            let other = app.documents[1].clone();
+            let position = text_position(&output, &other.original_name);
+            assert!(position.y < preview_y);
+            frame(
+                &mut app,
+                pointer_click(position, egui::PointerButton::Primary),
+            );
+            assert_eq!(app.focused.as_deref(), Some(other.id.as_str()));
         }
     }
 
