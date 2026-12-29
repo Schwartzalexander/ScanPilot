@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.0 — Preview sizing and text copying
+
+- Reset the zoom multiplier when clicking Actual, Fit width or Fit page, including the already selected mode, so each action restores its intended sizing.
+- Add a localized Copy all text button for all document pages, preferring corrected text with original-page fallback.
+- Add a Copy context menu for selected preview text using the same multi-line selection as Ctrl+C.
+
 ## 0.14.3 — Prevent PDF preview click-through
 
 - Restrict table-row selection and context menus to the visible interaction area so clicks in the PDF preview cannot activate clipped inbox or archive rows.

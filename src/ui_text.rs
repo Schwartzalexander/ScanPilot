@@ -5,6 +5,7 @@ pub fn set_language(language: &str) {
 }
 pub fn tr(text: &str) -> &str {
     let pair = match text {
+        "Copy all text" => ("Gesamten Text kopieren", "Copy all text"),
         "Input folder profiles" => ("Eingangsordner-Profile", "Input folder profiles"),
         "Click a row to edit its profile in a separate window." => (
             "Zeile anklicken, um das Profil in einem eigenen Fenster zu bearbeiten.",

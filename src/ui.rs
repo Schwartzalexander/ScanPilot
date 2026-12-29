@@ -2513,9 +2513,21 @@ impl App {
                 self.page = self.page.min(doc.pages.len() - 1);
             }
             ui.add(egui::Slider::new(&mut self.zoom, 0.25..=3.0).text("Zoom"));
-            ui.selectable_value(&mut self.fit, 0, tr("Actual"));
-            ui.selectable_value(&mut self.fit, 1, tr("Fit width"));
-            ui.selectable_value(&mut self.fit, 2, tr("Fit page"));
+            for (fit, label) in [(0, "Actual"), (1, "Fit width"), (2, "Fit page")] {
+                if ui.selectable_value(&mut self.fit, fit, tr(label)).clicked() {
+                    self.zoom = 1.0;
+                }
+            }
+            let text = preview_document_text(&doc);
+            if ui
+                .add_enabled(
+                    !text.trim().is_empty(),
+                    egui::Button::new(tr("Copy all text")),
+                )
+                .clicked()
+            {
+                ctx.copy_text(text);
+            }
         });
         let page_size = doc
             .pages
@@ -2609,12 +2621,12 @@ impl App {
                     let response = ui.add(
                         egui::Image::new(texture).fit_to_exact_size(page_size * display_scale),
                     );
-                    let pages = if doc.corrected_pages.is_empty() {
-                        &doc.pages
-                    } else {
-                        &doc.corrected_pages
-                    };
-                    if let Some(page) = pages.iter().find(|p| p.number == self.page + 1) {
+                    if let Some(page) = doc
+                        .corrected_pages
+                        .iter()
+                        .find(|p| p.number == self.page + 1)
+                        .or_else(|| doc.pages.iter().find(|p| p.number == self.page + 1))
+                    {
                         pdf_text_layer(ui, page, response.rect);
                     }
                 });
@@ -4188,11 +4200,82 @@ fn metadata_window_contents(ctx: &egui::Context, state: &MetadataWindow) {
     });
 }
 
+/// Copy every saved page in reading order, preferring its corrected text.
+fn preview_document_text(doc: &Document) -> String {
+    let mut pages = std::collections::BTreeMap::new();
+    for page in doc.pages.iter().chain(&doc.corrected_pages) {
+        pages.insert(page.number, page);
+    }
+    pages
+        .values()
+        .map(|page| {
+            if page.lines.is_empty() {
+                page.original_text.clone()
+            } else {
+                page.lines
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// Keep the scan authoritative; transparent, selectable OCR follows its page geometry.
 fn pdf_text_layer(ui: &mut egui::Ui, page: &crate::model::OcrPage, rect: egui::Rect) {
     if page.width <= 0.0 || page.height <= 0.0 {
         return;
     }
+    let response = ui.interact(
+        rect,
+        ui.id().with(("pdf-text-menu", page.number)),
+        egui::Sense::hover(),
+    );
+    let has_selection = ui
+        .ctx()
+        .plugin::<egui::text_selection::LabelSelectionState>()
+        .lock()
+        .has_selection();
+    let selection_id = response.id.with("selection");
+    if has_selection
+        && ui.input(|input| {
+            input.pointer.button_pressed(egui::PointerButton::Secondary)
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|p| response.interact_rect.contains(p))
+        })
+    {
+        // Pressing a popup button can clear egui's live label selection before
+        // its release/click. Keep the range captured when the menu was opened.
+        let selection = ui
+            .ctx()
+            .plugin::<egui::text_selection::LabelSelectionState>()
+            .lock()
+            .clone();
+        ui.data_mut(|data| data.insert_temp(selection_id, selection));
+    }
+    let secondary = has_selection && pointer_in_row(&response, egui::PointerButton::Secondary);
+    egui::Popup::menu(&response)
+        .open_memory(secondary.then_some(egui::SetOpenCommand::Bool(true)))
+        .at_pointer_fixed()
+        .show(|ui| {
+            if ui.button(tr("Copy")).clicked() {
+                if let Some(selection) = ui.data_mut(|data| {
+                    data.remove_temp::<egui::text_selection::LabelSelectionState>(selection_id)
+                }) {
+                    *ui.ctx()
+                        .plugin::<egui::text_selection::LabelSelectionState>()
+                        .lock() = selection;
+                }
+                // Let egui copy the exact multi-label selection, just like Ctrl+C.
+                // Dispatch before rendering the text layer in this pass.
+                ui.input_mut(|input| input.events.push(egui::Event::Copy));
+                ui.close();
+            }
+        });
     let sx = rect.width() / page.width;
     let sy = rect.height() / page.height;
     for line in &page.lines {
@@ -4224,14 +4307,39 @@ fn pdf_text_layer(ui: &mut egui::Ui, page: &crate::model::OcrPage, rect: egui::R
                 .max_rect(line_rect)
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
             |ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&line.text)
-                            .size(font_size)
-                            .color(egui::Color32::TRANSPARENT),
-                    )
-                    .selectable(true)
-                    .wrap_mode(egui::TextWrapMode::Extend),
+                // egui's selectable labels treat any mouse press as a new
+                // selection. Right-click must leave the existing range intact.
+                let context_click = ui.input(|input| {
+                    input.pointer.secondary_down()
+                        || input
+                            .pointer
+                            .button_released(egui::PointerButton::Secondary)
+                });
+                let (position, galley, mut response) = egui::Label::new(
+                    egui::RichText::new(&line.text)
+                        .size(font_size)
+                        .color(egui::Color32::TRANSPARENT),
+                )
+                .selectable(false)
+                .sense(if context_click {
+                    egui::Sense::hover()
+                } else {
+                    egui::Sense::click_and_drag() - egui::Sense::FOCUSABLE
+                })
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .layout_in_ui(ui);
+                if context_click {
+                    response
+                        .flags
+                        .remove(egui::response::Flags::IS_POINTER_BUTTON_DOWN_ON);
+                }
+                egui::text_selection::LabelSelectionState::label_text_selection(
+                    ui,
+                    &response,
+                    position,
+                    galley,
+                    egui::Color32::TRANSPARENT,
+                    egui::Stroke::NONE,
                 );
             },
         );
@@ -6417,17 +6525,111 @@ mod tests {
     }
 
     #[test]
+    fn preview_sizing_buttons_restore_zoom_and_copy_all_pages() {
+        set_language("en");
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        let mut doc = Document::new(&dir.path().join("Preview.pdf"), "fixture".into());
+        let page = |number, text: &str| crate::model::OcrPage {
+            number,
+            width: 400.0,
+            height: 600.0,
+            lines: vec![crate::model::OcrLine {
+                text: text.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // Deliberately unordered: copying must follow page order and prefer
+        // corrected text without losing pages that have no corrected version.
+        doc.pages = vec![page(2, "Zweite Seite €"), page(1, "Uncorrected")];
+        doc.corrected_pages = vec![page(1, "Korrigiert äöü")];
+        doc.pages.push(crate::model::OcrPage {
+            number: 3,
+            original_text: "Embedded text".into(),
+            ..Default::default()
+        });
+        app.documents.push(doc.clone());
+        app.open_preview(&doc);
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, events| {
+            ctx.run(raw_frame(1400.0, 900.0, events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.preview(ui, ctx));
+            })
+        };
+        frame(&mut app, vec![]);
+        for (fit, label) in [(0, "Actual"), (1, "Fit width"), (2, "Fit page")] {
+            for zoom in [0.25, 2.5] {
+                app.zoom = zoom;
+                let output = frame(&mut app, vec![]);
+                frame(
+                    &mut app,
+                    pointer_click(text_position(&output, label), egui::PointerButton::Primary),
+                );
+                assert_eq!(app.fit, fit);
+                assert_eq!(
+                    app.zoom, 1.0,
+                    "{label} must reset even when already selected"
+                );
+            }
+        }
+        let output = frame(&mut app, vec![]);
+        let output = frame(
+            &mut app,
+            pointer_click(
+                text_position(&output, "Copy all text"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert!(
+            output
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| matches!(
+                    command, egui::OutputCommand::CopyText(text)
+                        if text == "Korrigiert äöü\n\nZweite Seite €\n\nEmbedded text"
+                ))
+        );
+        app.documents[0].pages.clear();
+        app.documents[0].corrected_pages.clear();
+        let output = frame(&mut app, vec![]);
+        let output = frame(
+            &mut app,
+            pointer_click(
+                text_position(&output, "Copy all text"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert!(
+            !output
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::OutputCommand::CopyText(_)))
+        );
+    }
+
+    #[test]
     fn preview_ocr_text_can_be_selected_and_copied_on_the_page() {
+        set_language("en");
         let ctx = egui::Context::default();
         let page = crate::model::OcrPage {
             number: 1,
             width: 400.0,
             height: 200.0,
-            lines: vec![crate::model::OcrLine {
-                id: "p1-l1".into(),
-                text: "Synthetic selectable text".into(),
-                bbox: [20.0, 20.0, 360.0, 50.0],
-            }],
+            lines: vec![
+                crate::model::OcrLine {
+                    id: "p1-l1".into(),
+                    text: "Synthetic selectable text".into(),
+                    bbox: [20.0, 20.0, 360.0, 50.0],
+                },
+                crate::model::OcrLine {
+                    id: "p1-l2".into(),
+                    text: "Second selected line".into(),
+                    bbox: [20.0, 70.0, 360.0, 130.0],
+                },
+            ],
             ..Default::default()
         };
         let frame = |events: Vec<egui::Event>| {
@@ -6461,15 +6663,62 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             },
         ]);
-        frame(vec![egui::Event::PointerMoved(egui::pos2(365.0, 30.0))]);
+        frame(vec![egui::Event::PointerMoved(egui::pos2(359.0, 80.0))]);
         frame(vec![egui::Event::PointerButton {
-            pos: egui::pos2(365.0, 30.0),
+            pos: egui::pos2(359.0, 80.0),
             button: egui::PointerButton::Primary,
             pressed: false,
             modifiers: egui::Modifiers::NONE,
         }]);
         let output = frame(vec![egui::Event::Copy]);
-        assert!(output.platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyText(text) if text == "Synthetic selectable text")), "Dragging over the preview OCR must copy its complete text");
+        // The drag ends within the final word: copy only the marked characters.
+        let expected = "Synthetic selectable text\nSecond selected lin";
+        assert!(
+            output.platform_output.commands.iter().any(
+                |command| matches!(command, egui::OutputCommand::CopyText(text) if text == expected)
+            ),
+            "Dragging over the preview OCR must copy its complete text: {:?}",
+            output.platform_output.commands
+        );
+        frame(vec![
+            egui::Event::PointerMoved(egui::pos2(100.0, 30.0)),
+            egui::Event::PointerButton {
+                pos: egui::pos2(100.0, 30.0),
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(100.0, 30.0),
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let output = frame(vec![]);
+        let copy = text_position(&output, "Copy");
+        frame(vec![
+            egui::Event::PointerMoved(copy),
+            egui::Event::PointerButton {
+                pos: copy,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let output = frame(vec![egui::Event::PointerButton {
+            pos: copy,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(
+            output.platform_output.commands.iter().any(
+                |command| matches!(command, egui::OutputCommand::CopyText(text) if text == expected)
+            ),
+            "The context menu must copy the existing selection, not the clicked word or whole page: {:?}",
+            output.platform_output.commands
+        );
     }
 
     #[test]
