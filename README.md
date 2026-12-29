@@ -110,6 +110,21 @@ Right-click a document in the inbox **or History**:
    are saved per document. The selected provider receives stored corrected
   OCR (or fresh OCR), summary and bounded conversation context. Long documents use
   relevant excerpts; the answer explicitly discloses partial context.
+  Questions can also request general explanations, background information and
+  possible next steps beyond the document. Answers must distinguish document
+  evidence, general knowledge, researched facts and conditional inferences;
+  missing document-specific facts are not filled in from general knowledge.
+  ChatGPT/Codex may use hosted web search when appropriate (for example for current
+  legal rules or official procedures). **Settings → LLM provider → Web research
+  for questions when appropriate** controls this, enabled by default for Codex.
+  Search terms go to the search service via OpenAI; the model is instructed to
+  use generic public topics, not personal data or private document passages/URLs.
+  Source links and the research date are saved with the answer and links are
+  clickable. If no search ran, an explicit note says that general knowledge was
+  not checked for current accuracy. Ollama never gains external web access or
+  falls back to a cloud provider. Legal explanations and options are general
+  information, not a substitute for individual legal advice; check decisive facts,
+  jurisdiction and deadlines with authoritative sources or qualified counsel.
 - **Werte kopieren** groups recognized values into URL, email, postal address,
   code/identifier and phone submenus. One click copies the exact value;
   multiline addresses retain their line breaks.
@@ -182,7 +197,7 @@ Important keys:
 | Section | Settings |
 |---|---|
 | top level | `provider`: `local` (default) or `codex` |
-| `codex` | `timeout_seconds`, `context_tokens`, `retries`; `analysis`, `correction`, `summary`, `question` each have `model` and `reasoning` |
+| `codex` | `timeout_seconds`, `context_tokens`, `retries`, `question_web_search` (default `true`, questions only); `analysis`, `correction`, `summary`, `question` each have `model` and `reasoning` |
 | `general` | `setup_complete`, `autostart`, `start_minimized`, `close_to_tray`, `minimize_to_tray`, `theme` |
 | `inbox` | absolute `path`, `process_existing`, `recursive`, `settle_seconds` |
 | `archive` | `roots`, `excluded_paths`, `candidate_limit`, `refresh_seconds`, `allow_new_directory_suggestions`, `hash_scan_enabled` |
@@ -199,7 +214,9 @@ No model date means the persisted local date at initial discovery is used, not a
 date from the scanner filename.
 
 Editable prompts live in `prompts/`. Missing defaults are installed without
-overwriting edited prompts. `chat.txt` controls document questions. Test changed
+overwriting edited prompts. The exact unchanged pre-0.12 document-only chat default
+is upgraded automatically; customized chat prompts remain untouched. `chat.txt`
+controls document questions within the mandatory evidence/research trust boundary. Test changed
 prompts before enabling live processing.
 
 ## Non-destructive command-line test

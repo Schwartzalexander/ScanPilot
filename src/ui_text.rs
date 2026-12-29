@@ -465,7 +465,26 @@ pub fn tr(text: &str) -> &str {
             "Sending text context / waiting for model answer…",
         ),
         "Saving answer…" => ("Antwort wird gespeichert…", "Saving answer…"),
-        "Frage zum Dokument…" => ("Frage zum Dokument…", "Question about this document…"),
+        "Frage, Erklärung oder Handlungsmöglichkeiten…" => (
+            "Frage, Erklärung oder Handlungsmöglichkeiten…",
+            "Question, explanation or possible next steps…",
+        ),
+        "Web research for questions when appropriate" => (
+            "Webrecherche für Fragen bei Bedarf",
+            "Web research for questions when appropriate",
+        ),
+        "ChatGPT may search public topics via OpenAI. Search terms are sent to the search service. Other document tasks do not use web search." => {
+            (
+                "ChatGPT darf öffentliche Themen über OpenAI recherchieren. Suchbegriffe werden an den Suchdienst gesendet. Andere Dokumentaufgaben nutzen keine Webrecherche.",
+                "ChatGPT may search public topics via OpenAI. Search terms are sent to the search service. Other document tasks do not use web search.",
+            )
+        }
+        "Ergänzende Erklärungen und Handlungsmöglichkeiten sind möglich. ChatGPT kann bei aktivierter Webrecherche öffentliche Quellen hinzuziehen; Ollama nutzt nur Allgemeinwissen ohne Aktualitätsprüfung." => {
+            (
+                "Ergänzende Erklärungen und Handlungsmöglichkeiten sind möglich. ChatGPT kann bei aktivierter Webrecherche öffentliche Quellen hinzuziehen; Ollama nutzt nur Allgemeinwissen ohne Aktualitätsprüfung.",
+                "Ask for explanations and possible next steps beyond the document. ChatGPT can consult public sources when web research is enabled; Ollama uses general knowledge without checking current accuracy.",
+            )
+        }
         "Strg+Enter sendet die Frage" => (
             "Strg+Enter sendet die Frage",
             "Ctrl+Enter sends the question",
@@ -1047,10 +1066,10 @@ pub fn tr(text: &str) -> &str {
                 "Creates the short and detailed summaries. Uses the analysis model if no model is selected.",
             )
         }
-        "Answers questions from saved document text and conversation history. Uses the analysis model if no model is selected." => {
+        "Explains documents, adds general knowledge and suggests next steps. ChatGPT can research public sources when enabled. Uses the analysis model if no model is selected." => {
             (
-                "Beantwortet Fragen anhand des gespeicherten Dokumenttexts und Gesprächsverlaufs. Ohne Auswahl wird das Analysemodell verwendet.",
-                "Answers questions from saved document text and conversation history. Uses the analysis model if no model is selected.",
+                "Erklärt Dokumente, ergänzt Allgemeinwissen und schlägt nächste Schritte vor. ChatGPT kann bei aktivierter Webrecherche öffentliche Quellen recherchieren. Ohne Auswahl wird das Analysemodell verwendet.",
+                "Explains documents, adds general knowledge and suggests next steps. ChatGPT can research public sources when enabled. Uses the analysis model if no model is selected.",
             )
         }
         "Corrects fresh OCR. Uses the analysis model if no model is selected. Vision requires an image-capable model." => {

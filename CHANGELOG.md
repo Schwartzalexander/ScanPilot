@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.12.0 — Contextual explanations and optional web research
+
+- Let document questions use clearly distinguished general knowledge and derive explanations, conditional options and practical next steps beyond the document.
+- Enable optional, on-demand hosted web search for ChatGPT/Codex questions, with saved source links, a research date and clickable links; retain tool-free OCR, analysis and summaries.
+- Add a provider setting to disable web research, explicitly disclose answers without live research and keep Ollama local-only.
+- Instruct legal answers to identify jurisdiction, missing facts, prerequisites, risks and deadlines without inventing document facts or promising outcomes.
+- Preserve prompt-injection boundaries and reject all non-search actions; instruct searches to use generic public terms without private document data.
+- Upgrade only the exact former factory chat prompt while preserving customized prompts and existing document/conversation data.
+
 ## 0.11.3 — Keyboard shortcut for document questions
 
 - Send the current question with Ctrl+Enter and keep ordinary Enter available for multiline text.

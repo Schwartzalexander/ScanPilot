@@ -32,6 +32,7 @@ pub struct CodexConfig {
     pub correction: ModelSelection,
     pub summary: ModelSelection,
     pub question: ModelSelection,
+    pub question_web_search: bool,
     pub timeout_seconds: u64,
     pub context_tokens: usize,
     pub retries: u32,
@@ -77,6 +78,7 @@ impl Default for CodexConfig {
             correction: ModelSelection::default(),
             summary: ModelSelection::default(),
             question: ModelSelection::default(),
+            question_web_search: true,
             timeout_seconds: 180,
             context_tokens: 30000,
             retries: 2,
@@ -463,6 +465,7 @@ mod tests {
         let mut config: Config =
             toml::from_str("[ollama]\nanalysis_model = 'retained-local'\n").unwrap();
         assert_eq!(config.provider, LlmProvider::Local);
+        assert!(config.codex.question_web_search);
         assert_eq!(config.analysis_model(), "retained-local");
         config.provider = LlmProvider::Codex;
         config.codex.analysis = ModelSelection {
@@ -473,6 +476,7 @@ mod tests {
             model: "cloud-chat".into(),
             reasoning: "low".into(),
         };
+        config.codex.question_web_search = false;
         config.archive.use_embeddings = true;
         config.ollama.base_url = "unused-invalid-local-url".into();
         config.validate().unwrap();
@@ -481,6 +485,7 @@ mod tests {
         let restored: Config = toml::from_str(&serialized).unwrap();
         assert_eq!(restored.analysis_model(), "cloud-analysis");
         assert_eq!(restored.codex.question.reasoning, "low");
+        assert!(!restored.codex.question_web_search);
         assert_eq!(restored.codex.analysis.reasoning, "high");
         assert_eq!(restored.ollama.analysis_model, "retained-local");
         let mut invalid = restored;

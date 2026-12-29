@@ -367,6 +367,14 @@ pub struct Codex {
     app_dir: PathBuf,
     models: OnceLock<Vec<CodexModel>>,
 }
+
+#[derive(Debug)]
+pub(crate) struct QuestionResponse {
+    pub text: String,
+    pub searched: bool,
+    pub sources: Vec<(String, String)>,
+}
+
 impl Codex {
     pub fn new(app_dir: &Path, timeout: u64) -> Result<Self> {
         Ok(Self {
@@ -400,6 +408,31 @@ impl Codex {
         schema: &Value,
         cancelled: &AtomicBool,
     ) -> Result<String> {
+        self.request(selection, system, (user, image), schema, cancelled, false)
+            .map(|response| response.text)
+    }
+
+    pub(crate) fn answer_question(
+        &self,
+        selection: &ModelSelection,
+        system: &str,
+        user: &str,
+        schema: &Value,
+        cancelled: &AtomicBool,
+    ) -> Result<QuestionResponse> {
+        self.request(selection, system, (user, None), schema, cancelled, true)
+    }
+
+    fn request(
+        &self,
+        selection: &ModelSelection,
+        system: &str,
+        input: (&str, Option<&[u8]>),
+        schema: &Value,
+        cancelled: &AtomicBool,
+        research: bool,
+    ) -> Result<QuestionResponse> {
+        let (user, image) = input;
         ensure!(
             !cancelled.load(Ordering::Acquire),
             "Model request cancelled"
@@ -417,6 +450,9 @@ impl Codex {
         );
         let tokens = credentials(&self.app_dir, &self.client)?;
         let mut body = request_body(selection, system, user, image, schema);
+        if research {
+            enable_question_research(&mut body);
+        }
         if model.reasoning.is_empty() {
             body.as_object_mut().unwrap().remove("reasoning");
         }
@@ -435,7 +471,7 @@ fn send_response(
     tokens: &Tokens,
     body: &Value,
     cancelled: &AtomicBool,
-) -> Result<String> {
+) -> Result<QuestionResponse> {
     ensure!(
         !cancelled.load(Ordering::Acquire),
         "Model request cancelled"
@@ -460,7 +496,7 @@ fn send_response(
         "ChatGPT request failed (HTTP {}). Check model/reasoning availability, plan limits and connection; reconnect on HTTP 401/403.",
         status.as_u16()
     );
-    read_events(response, cancelled)
+    read_events(response, cancelled, body["tool_choice"] == "auto")
 }
 fn parse_models(value: Value) -> Result<Vec<CodexModel>> {
     let listed = value["models"]
@@ -523,7 +559,18 @@ fn request_body(
         "tools": [], "tool_choice":"none"
     })
 }
-fn read_events(reader: impl Read, cancelled: &AtomicBool) -> Result<String> {
+
+fn enable_question_research(body: &mut Value) {
+    body["tools"] = json!([{"type":"web_search","external_web_access":true}]);
+    body["tool_choice"] = json!("auto");
+    body["include"] = json!(["web_search_call.action.sources"]);
+}
+
+fn read_events(
+    reader: impl Read,
+    cancelled: &AtomicBool,
+    research: bool,
+) -> Result<QuestionResponse> {
     let mut reader = BufReader::new(reader);
     let mut total = 0;
     let mut event = String::new();
@@ -560,7 +607,7 @@ fn read_events(reader: impl Read, cancelled: &AtomicBool) -> Result<String> {
                 .map_err(|_| anyhow::anyhow!("Invalid ChatGPT stream event"))?;
             event.clear();
             match value["type"].as_str() {
-                Some("response.completed") => return completed_text(&value["response"]),
+                Some("response.completed") => return completed_text(&value["response"], research),
                 Some("response.failed" | "response.incomplete" | "error") => bail!(
                     "ChatGPT response failed or was incomplete; no partial output was accepted"
                 ),
@@ -569,7 +616,7 @@ fn read_events(reader: impl Read, cancelled: &AtomicBool) -> Result<String> {
         }
     }
 }
-fn completed_text(response: &Value) -> Result<String> {
+fn completed_text(response: &Value, research: bool) -> Result<QuestionResponse> {
     ensure!(
         response["status"] == "completed",
         "ChatGPT response is incomplete"
@@ -578,9 +625,21 @@ fn completed_text(response: &Value) -> Result<String> {
         .as_array()
         .context("ChatGPT returned no output")?;
     let mut text = String::new();
+    let mut searched = false;
+    let mut sources = Vec::new();
     for item in output {
         match item["type"].as_str() {
             Some("reasoning") => {}
+            Some("web_search_call") if research => {
+                ensure!(
+                    item["status"] == "completed",
+                    "ChatGPT web research was incomplete; no answer was accepted"
+                );
+                searched = true;
+                for source in item["action"]["sources"].as_array().into_iter().flatten() {
+                    collect_source(source, &mut sources);
+                }
+            }
             Some("message") => {
                 ensure!(
                     item["role"] == "assistant",
@@ -599,13 +658,79 @@ fn completed_text(response: &Value) -> Result<String> {
                             .as_str()
                             .context("Missing ChatGPT output text")?,
                     );
+                    if research {
+                        for annotation in content["annotations"].as_array().into_iter().flatten() {
+                            if annotation["type"] == "url_citation" {
+                                collect_source(annotation, &mut sources);
+                            }
+                        }
+                    }
                 }
             }
             _ => bail!("ChatGPT returned an unexpected tool/action; response rejected"),
         }
     }
     ensure!(!text.trim().is_empty(), "ChatGPT returned no text");
-    Ok(text)
+    Ok(QuestionResponse {
+        text,
+        searched,
+        sources,
+    })
+}
+
+/// Source links are displayed, never fetched by ScanPilot. Accept only bounded
+/// public HTTP(S) links without credentials; no file/command/custom protocols.
+pub(crate) fn public_source_url(value: &str) -> bool {
+    if value.len() > 2048 || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(value) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_broadcast()
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            !ip.is_loopback()
+                && !ip.is_unspecified()
+                && (ip.segments()[0] & 0xfe00) != 0xfc00
+                && (ip.segments()[0] & 0xffc0) != 0xfe80
+                && ip.to_ipv4_mapped().is_none()
+        }
+        Err(_) => host.contains('.') && !host.ends_with(".localhost") && !host.ends_with(".local"),
+    }
+}
+
+fn collect_source(value: &Value, sources: &mut Vec<(String, String)>) {
+    let Some(url) = value["url"].as_str().filter(|url| public_source_url(url)) else {
+        return;
+    };
+    if sources.len() >= 16 || sources.iter().any(|(_, existing)| existing == url) {
+        return;
+    }
+    let title: String = value["title"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    sources.push((title, url.to_owned()));
 }
 
 #[cfg(test)]
@@ -686,10 +811,15 @@ mod tests {
         let completed = json!({"type":"response.completed","response":{"status":"completed","output":[
             {"type":"message","role":"assistant","content":[{"type":"output_text","text":"{\"answer\":\"synthetic\"}"}]}]}});
         let sse = format!("data: {completed}\n\n");
+        let researched = json!({"type":"response.completed","response":{"status":"completed","output":[
+            {"type":"web_search_call","status":"completed","action":{"type":"search","sources":[
+                {"url":"https://www.gesetze-im-internet.de/","title":"Official legislation"}]}},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"{\"answer\":\"Researched explanation\"}"}]}]}});
+        let research_sse = format!("data: {researched}\n\n");
         let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
         let server = std::thread::spawn(move || {
-            for body in [tokens_response, models_response, sse] {
+            for body in [tokens_response, models_response, sse, research_sse] {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
@@ -758,7 +888,36 @@ mod tests {
             &AtomicBool::new(false),
         )
         .unwrap();
-        assert_eq!(answer, "{\"answer\":\"synthetic\"}");
+        assert_eq!(answer.text, "{\"answer\":\"synthetic\"}");
+        assert!(!answer.searched && answer.sources.is_empty());
+        let mut research_body = request_body(
+            &ModelSelection {
+                model: models[0].id.clone(),
+                reasoning: "high".into(),
+            },
+            "Research public legal concepts only",
+            "{\"latest_question\":\"Explain possible legal next steps\"}",
+            None,
+            &json!({"type":"object"}),
+        );
+        enable_question_research(&mut research_body);
+        let answer = send_response(
+            &http,
+            &format!("{base}/responses"),
+            &tokens,
+            &research_body,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(answer.searched);
+        assert_eq!(answer.text, "{\"answer\":\"Researched explanation\"}");
+        assert_eq!(
+            answer.sources,
+            vec![(
+                "Official legislation".into(),
+                "https://www.gesetze-im-internet.de/".into()
+            )]
+        );
         server.join().unwrap();
         let requests = requests.lock().unwrap();
         assert!(requests[0].0.starts_with("post /oauth/token "));
@@ -775,6 +934,80 @@ mod tests {
         assert_eq!(sent["reasoning"]["effort"], "max");
         assert_eq!(sent["text"]["format"]["strict"], true);
         assert_eq!(sent["tools"], json!([]));
+        let sent: Value = serde_json::from_str(&requests[3].1).unwrap();
+        assert_eq!(
+            sent["tools"],
+            json!([{"type":"web_search","external_web_access":true}])
+        );
+        assert_eq!(sent["tool_choice"], "auto");
+        assert_eq!(sent["include"], json!(["web_search_call.action.sources"]));
+        assert_eq!(sent["text"]["format"]["strict"], true);
+    }
+
+    #[test]
+    fn research_accepts_only_completed_searches_and_preserves_safe_source_links() {
+        let response = json!({"status":"completed","output":[
+            {"type":"web_search_call","status":"completed","action":{"type":"search","sources":[
+                {"url":"https://www.muenchen.de/rathaus","title":"City\nsource"},
+                {"url":"file:///C:/private","title":"Private file"},
+                {"url":"https://user:password@example.org/","title":"Credentials"}]}},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"{\"answer\":\"General explanation\"}",
+                "annotations":[{"type":"url_citation","url":"https://www.muenchen.de/rathaus","title":"Duplicate"},
+                    {"type":"url_citation","url":"https://www.gesetze-im-internet.de/","title":"Law"}]}]}]});
+        let stream = format!(
+            "data: {}\n\n",
+            json!({"type":"response.completed","response":response})
+        );
+        let answer = read_events(stream.as_bytes(), &AtomicBool::new(false), true).unwrap();
+        assert!(answer.searched);
+        assert_eq!(answer.sources.len(), 2);
+        assert_eq!(answer.sources[0].0, "Citysource");
+        assert_eq!(answer.text, "{\"answer\":\"General explanation\"}");
+        assert!(completed_text(&response, false).is_err());
+        for item in [
+            json!({"type":"function_call","arguments":"PRIVATE"}),
+            json!({"type":"local_shell_call"}),
+            json!({"type":"web_search_call","status":"failed"}),
+            json!({"type":"web_search_call","status":"in_progress"}),
+        ] {
+            let mut invalid = response.clone();
+            invalid["output"].as_array_mut().unwrap().push(item);
+            let error = completed_text(&invalid, true).unwrap_err();
+            assert!(!format!("{error:#}").contains("PRIVATE"));
+        }
+        let no_search = completed_text(&json!({"status":"completed","output":[
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"{\"answer\":\"Knowledge only\"}"}]}]}), true).unwrap();
+        assert!(!no_search.searched && no_search.sources.is_empty());
+    }
+
+    #[test]
+    fn source_links_reject_unsafe_protocols_credentials_and_local_addresses() {
+        for url in [
+            "file:///C:/secret",
+            "javascript:alert(1)",
+            "https://user:pass@example.com/",
+            "http://localhost/",
+            "http://127.0.0.1/",
+            "http://192.168.1.1/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[fd00::1]/",
+            "http://host.local/",
+            "https://example.com/\nprivate",
+            "",
+        ] {
+            assert!(!public_source_url(url), "{url}");
+        }
+        assert!(public_source_url("https://www.muenchen.de/"));
+        let mut sources = Vec::new();
+        for number in 0..100 {
+            collect_source(
+                &json!({"url":format!("https://example.org/{number}"),"title":"x".repeat(300)}),
+                &mut sources,
+            );
+        }
+        assert_eq!(sources.len(), 16);
+        assert_eq!(sources[0].0.chars().count(), 200);
     }
 
     #[test]
@@ -784,7 +1017,7 @@ mod tests {
         assert!(parse_models(json!({"models":[]})).is_err());
         let response = json!({"status":"completed","output":[{"type":"function_call","arguments":"SECRET_DOCUMENT"}]});
         assert!(
-            !completed_text(&response)
+            !completed_text(&response, false)
                 .unwrap_err()
                 .to_string()
                 .contains("SECRET_DOCUMENT")
@@ -792,7 +1025,8 @@ mod tests {
         assert!(
             !read_events(
                 b"data: {\"type\":\"error\",\"message\":\"SECRET_DOCUMENT\"}\n\n".as_slice(),
-                &AtomicBool::new(false)
+                &AtomicBool::new(false),
+                false,
             )
             .unwrap_err()
             .to_string()
@@ -868,7 +1102,9 @@ mod tests {
             json!({"type":"response.completed","response":response})
         );
         assert_eq!(
-            read_events(stream.as_bytes(), &cancelled).unwrap(),
+            read_events(stream.as_bytes(), &cancelled, false)
+                .unwrap()
+                .text,
             "{\"ok\":true}"
         );
         for stream in [
@@ -876,14 +1112,17 @@ mod tests {
             "data: {\"type\":\"response.incomplete\"}\n\n",
             "",
         ] {
-            assert!(read_events(stream.as_bytes(), &cancelled).is_err());
+            assert!(read_events(stream.as_bytes(), &cancelled, false).is_err());
         }
         assert!(
-            completed_text(&json!({"status":"completed","output":[{"type":"function_call"}]}))
-                .is_err()
+            completed_text(
+                &json!({"status":"completed","output":[{"type":"function_call"}]}),
+                false
+            )
+            .is_err()
         );
-        assert!(completed_text(&json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"refusal"}]}]})).is_err());
+        assert!(completed_text(&json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"refusal"}]}]}), false).is_err());
         cancelled.store(true, Ordering::Release);
-        assert!(read_events(stream.as_bytes(), &cancelled).is_err());
+        assert!(read_events(stream.as_bytes(), &cancelled, false).is_err());
     }
 }

@@ -1133,6 +1133,10 @@ impl App {
         ] {
             codex_model_selector(ui, label, selection, &fallback, &self.codex_settings.models);
         }
+        ui.checkbox(
+            &mut self.draft.codex.question_web_search,
+            tr("Web research for questions when appropriate"),
+        ).on_hover_text(tr("ChatGPT may search public topics via OpenAI. Search terms are sent to the search service. Other document tasks do not use web search."));
         ui.small(tr("Codex does not provide embeddings. Directory retrieval uses local lexical matching; saved Ollama embedding settings are retained."));
         ui.horizontal(|ui| {
             ui.label(tr("Request timeout (seconds)"));
@@ -1762,7 +1766,7 @@ impl App {
                             ui.collapsing(tr("Technical details (original)"), |ui| { readonly_text(ui, error); });
                         }
                         ui.add(egui::TextEdit::multiline(&mut state.input)
-                            .hint_text(tr("Frage zum Dokument…")).desired_rows(3).desired_width(f32::INFINITY));
+                            .hint_text(tr("Frage, Erklärung oder Handlungsmöglichkeiten…")).desired_rows(3).desired_width(f32::INFINITY));
                         ui.small(tr("Strg+Enter sendet die Frage"));
                         let can_send = !stopping && !state.busy && !state.input.trim().is_empty();
                         let shortcut = ui.input_mut(|input| {
@@ -1779,13 +1783,18 @@ impl App {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.heading(&state.title);
                         ui.small(tr("Antworten verwenden gespeicherte OCR und Zusammenfassung, auch ohne PDF. Bei langen Dokumenten können relevante Auszüge statt des gesamten Texts verwendet werden."));
+                        ui.small(tr("Ergänzende Erklärungen und Handlungsmöglichkeiten sind möglich. ChatGPT kann bei aktivierter Webrecherche öffentliche Quellen hinzuziehen; Ollama nutzt nur Allgemeinwissen ohne Aktualitätsprüfung."));
                         ui.small(tr("Der Verlauf wird gespeichert; Antworten können Fehler enthalten."));
                         ui.separator();
                         egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
                             for message in &state.messages {
                                 ui.push_id(&message.id, |ui| {
                                     ui.strong(tr(if message.role == "user" { "Sie" } else { "Assistent" }));
-                                    readonly_text(ui, &message.content);
+                                    if message.role == "assistant" {
+                                        chat_answer_text(ui, &message.content);
+                                    } else {
+                                        readonly_text(ui, &message.content);
+                                    }
                                     if ui.small_button(tr("Kopieren")).clicked() { ctx.copy_text(message.content.clone()); }
                                     ui.separator();
                                 });
@@ -3841,6 +3850,27 @@ fn readonly_text(ui: &mut egui::Ui, text: &str) {
     );
 }
 
+fn chat_answer_text(ui: &mut egui::Ui, text: &str) {
+    // Persist plain-text links with the answer so they remain usable after restart.
+    // Only standalone, validated HTTP(S) links become clickable; never auto-open.
+    let mut start = 0;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let url = line.trim();
+        if crate::codex::public_source_url(url) {
+            if start < offset {
+                readonly_text(ui, text[start..offset].trim_end());
+            }
+            ui.hyperlink_to(url, url);
+            start = offset + line.len();
+        }
+        offset += line.len();
+    }
+    if start < text.len() {
+        readonly_text(ui, text[start..].trim_end());
+    }
+}
+
 fn summary_area(ui: &mut egui::Ui, title: &str, text: &str) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -4128,7 +4158,7 @@ fn model_selector(ui: &mut egui::Ui, label: &str, value: &mut String, models: &[
             "Creates the short and detailed summaries. Uses the analysis model if no model is selected."
         }
         "Question model" => {
-            "Answers questions from saved document text and conversation history. Uses the analysis model if no model is selected."
+            "Explains documents, adds general knowledge and suggests next steps. ChatGPT can research public sources when enabled. Uses the analysis model if no model is selected."
         }
         "Correction model (blank = analysis)" => {
             "Corrects fresh OCR. Uses the analysis model if no model is selected. Vision requires an image-capable model."
@@ -6144,6 +6174,7 @@ mod tests {
                 "Analysis model",
                 "Summary model",
                 "Question model",
+                "Web research for questions when appropriate",
                 "Correction model (blank = analysis)",
             ] {
                 assert!(
@@ -6170,9 +6201,90 @@ mod tests {
         }));
         assert!(texts.iter().any(|text| text == tr("Ollama base URL")));
         assert!(!texts.iter().any(|text| text == tr("Link OpenAI account…")));
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == tr("Web research for questions when appropriate"))
+        );
         assert_eq!(app.draft.ollama.analysis_model, "retained-local");
         assert_eq!(app.draft.codex.question.reasoning, "max");
         set_language("de");
+    }
+
+    #[test]
+    fn chat_sources_are_clickable_only_on_user_request_and_unsafe_links_stay_text() {
+        let ctx = egui::Context::default();
+        let answer = "Explanation\n\nOfficial source\nhttps://www.muenchen.de/\nfile:///C:/private.pdf\nhttp://127.0.0.1/";
+        let frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| chat_answer_text(ui, answer));
+                },
+            )
+        };
+        frame(vec![]);
+        let output = frame(vec![]);
+        assert!(
+            !output
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::OutputCommand::OpenUrl(_)))
+        );
+        let texts = rendered_text(output.clone());
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("file:///C:/private.pdf"))
+        );
+        let output = frame(pointer_click(
+            text_position(&output, "https://www.muenchen.de/"),
+            egui::PointerButton::Primary,
+        ));
+        assert!(output.platform_output.commands.iter().any(|command| matches!(
+            command, egui::OutputCommand::OpenUrl(url) if url.url == "https://www.muenchen.de/"
+        )));
+    }
+
+    #[test]
+    fn codex_question_web_research_setting_can_be_disabled_in_the_ui() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        app.codex_settings.checked = true;
+        app.draft.provider = LlmProvider::Codex;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 1400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.codex_fields(ui));
+                },
+            )
+        };
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        let position = text_position(&output, tr("Web research for questions when appropriate"));
+        assert!(app.draft.codex.question_web_search);
+        frame(
+            &mut app,
+            pointer_click(position, egui::PointerButton::Primary),
+        );
+        assert!(!app.draft.codex.question_web_search);
     }
 
     #[test]
