@@ -6154,6 +6154,68 @@ mod tests {
     }
 
     #[test]
+    fn inbox_delete_actions_keep_confirmation_open_until_confirmed() {
+        set_language("en");
+        for context_menu in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = test_app(dir.path().to_owned());
+            let source = dir.path().join("Synthetic.pdf");
+            std::fs::write(&source, b"synthetic").unwrap();
+            let doc = Document::new(&source, "fixture".into());
+            app.selected.insert(doc.id.clone());
+            app.documents.push(doc);
+            let (sender, commands) = mpsc::channel();
+            app.engine.sender = sender;
+            let ctx = egui::Context::default();
+            let frame = |app: &mut App, events| {
+                ctx.run(raw_frame(1000.0, 800.0, events), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.inbox(ui));
+                    app.deletion_confirmation(ctx);
+                })
+            };
+            frame(&mut app, vec![]);
+            let mut output = frame(&mut app, vec![]);
+            if context_menu {
+                let position = text_position(&output, "Pending");
+                frame(
+                    &mut app,
+                    pointer_click(position, egui::PointerButton::Secondary),
+                );
+                output = frame(&mut app, vec![]);
+            }
+            frame(
+                &mut app,
+                pointer_click(
+                    text_position(
+                        &output,
+                        if context_menu {
+                            "Delete file…"
+                        } else {
+                            "Delete selected…"
+                        },
+                    ),
+                    egui::PointerButton::Primary,
+                ),
+            );
+            assert!(app.delete_request.is_some(), "context menu: {context_menu}");
+            assert!(commands.try_recv().is_err());
+            let output = frame(&mut app, vec![]);
+            frame(
+                &mut app,
+                pointer_click(
+                    text_position(&output, "Confirm: move to Recycle Bin"),
+                    egui::PointerButton::Primary,
+                ),
+            );
+            assert!(app.delete_request.is_none());
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Command::DeleteInbox { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn deletion_dialogs_explain_scope_and_never_send_commands_before_confirmation() {
         set_language("en");
         for history in [false, true] {

@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     time::{Duration, Instant, SystemTime},
@@ -133,12 +133,35 @@ pub struct EngineHandle {
     pub receiver: Receiver<Event>,
 }
 
+fn interrupts_processing(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::DeleteInbox { .. } | Command::Recycle { .. } | Command::ForgetHistory(_)
+    )
+}
+
+fn queue_job(jobs: &Sender<Command>, pending_deletions: &AtomicUsize, command: Command) -> bool {
+    let interrupt = interrupts_processing(&command);
+    if interrupt {
+        pending_deletions.fetch_add(1, Ordering::AcqRel);
+    }
+    if jobs.send(command).is_err() {
+        if interrupt {
+            pending_deletions.fetch_sub(1, Ordering::AcqRel);
+        }
+        return false;
+    }
+    true
+}
+
 pub fn spawn(app_dir: PathBuf, config: Config) -> Result<EngineHandle> {
     let store = Store::open(&app_dir.join("state.db"))?;
     let (sender, commands) = mpsc::channel();
     let (events, receiver) = mpsc::channel();
     let (jobs, job_rx) = mpsc::channel();
     let stopped = Arc::new(AtomicBool::new(false));
+    let pending_deletions = Arc::new(AtomicUsize::new(0));
+    let router_deletions = pending_deletions.clone();
     let stop_router = stopped.clone();
     let preview_dir = app_dir.clone();
     let preview_events = events.clone();
@@ -262,7 +285,7 @@ pub fn spawn(app_dir: PathBuf, config: Config) -> Result<EngineHandle> {
                         break;
                     }
                     other => {
-                        if jobs.send(other).is_err() {
+                        if !queue_job(&jobs, &router_deletions, other) {
                             break;
                         }
                     }
@@ -274,6 +297,7 @@ pub fn spawn(app_dir: PathBuf, config: Config) -> Result<EngineHandle> {
         .name("scanpilot-worker".into())
         .spawn(move || {
             let mut worker = Worker::new(app_dir, config, store, events, stopped);
+            worker.pending_deletions = pending_deletions;
             if let Err(e) = worker.run(job_rx) {
                 worker.error(format!("Worker stopped: {e:#}"));
             }
@@ -299,6 +323,7 @@ struct Worker {
     store: Store,
     events: Sender<Event>,
     stopped: Arc<AtomicBool>,
+    pending_deletions: Arc<AtomicUsize>,
     paused: bool,
     directories: Vec<index::Directory>,
     stable: HashMap<PathBuf, (u64, SystemTime, Instant)>,
@@ -323,6 +348,7 @@ impl Worker {
             store,
             events,
             stopped,
+            pending_deletions: Arc::new(AtomicUsize::new(0)),
             paused: false,
             directories: vec![],
             stable: HashMap::new(),
@@ -335,7 +361,7 @@ impl Worker {
     }
 }
 
-/// Bridge the router's stop flag to cancellable native/PDF and HTTP backends.
+/// Bridge shutdown and pending deletions to cancellable native/PDF and HTTP backends.
 /// Dropping the guard promptly stops its monitor after the job finishes.
 struct CancellationBridge {
     done: Sender<()>,
@@ -344,10 +370,19 @@ struct CancellationBridge {
 
 impl CancellationBridge {
     fn new(stopped: Arc<AtomicBool>, handles: Vec<Arc<AtomicBool>>) -> Self {
+        Self::with_pending_deletions(stopped, Arc::new(AtomicUsize::new(0)), handles)
+    }
+
+    fn with_pending_deletions(
+        stopped: Arc<AtomicBool>,
+        pending_deletions: Arc<AtomicUsize>,
+        handles: Vec<Arc<AtomicBool>>,
+    ) -> Self {
         let (done, receiver) = mpsc::channel();
         let thread = std::thread::spawn(move || {
             loop {
-                if stopped.load(Ordering::Acquire) {
+                if stopped.load(Ordering::Acquire) || pending_deletions.load(Ordering::Acquire) > 0
+                {
                     for handle in handles {
                         handle.store(true, Ordering::Release);
                     }
@@ -457,16 +492,29 @@ impl Worker {
             if self.stopped.load(Ordering::Relaxed) {
                 break;
             }
-            match commands.recv_timeout(Duration::from_millis(500)) {
-                Ok(Command::Exit) => break,
-                Ok(command) => {
-                    if let Err(e) = self.command(command) {
-                        self.error(format!("{e:#}"));
-                    }
-                    self.snapshot()?;
-                }
+            let first = match commands.recv_timeout(Duration::from_millis(500)) {
+                Ok(command) => Some(command),
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+            };
+            // Finish queued user actions before starting another expensive background job.
+            for command in first.into_iter().chain(commands.try_iter()) {
+                if matches!(command, Command::Exit) {
+                    self.stopped.store(true, Ordering::Release);
+                    break;
+                }
+                let interrupt = interrupts_processing(&command);
+                let result = self.command(command);
+                if interrupt {
+                    self.pending_deletions.fetch_sub(1, Ordering::AcqRel);
+                }
+                if let Err(e) = result {
+                    self.error(format!("{e:#}"));
+                }
+                self.snapshot()?;
+            }
+            if self.stopped.load(Ordering::Acquire) {
+                break;
             }
             let desired: HashMap<_, _> = self
                 .config
@@ -534,6 +582,14 @@ impl Worker {
                             self.store.save(&doc)?;
                             break;
                         }
+                        if self.pending_deletions.load(Ordering::Acquire) > 0 {
+                            // Yield to deletion without charging a retry or discarding saved stages.
+                            doc.status = "queued".into();
+                            doc.error = None;
+                            self.store.save(&doc)?;
+                            self.snapshot()?;
+                            continue;
+                        }
                         doc.attempts += 1;
                         let transient = doc.attempts <= self.config.advanced.max_retries;
                         doc.status = if transient { "retry_pending" } else { "failed" }.into();
@@ -566,7 +622,10 @@ impl Worker {
                     // Legacy profiles use their saved text, even when the PDF
                     // has disappeared. One attempt per run avoids offline hot loops.
                     self.summary_attempted.insert(doc.id.clone());
-                    self.command(Command::GenerateSummary(doc.id))?;
+                    self.command(Command::GenerateSummary(doc.id.clone()))?;
+                    if self.pending_deletions.load(Ordering::Acquire) > 0 {
+                        self.summary_attempted.remove(&doc.id);
+                    }
                 }
             }
         }
@@ -802,15 +861,25 @@ impl Worker {
         if self.stopped.load(Ordering::Relaxed) {
             bail!("Processing cancelled; stage retained");
         }
+        ensure!(
+            self.pending_deletions.load(Ordering::Acquire) == 0,
+            "Processing interrupted for a pending deletion; completed stages are retained"
+        );
         Ok(())
     }
+    fn cancellation_bridge(&self, handles: Vec<Arc<AtomicBool>>) -> CancellationBridge {
+        CancellationBridge::with_pending_deletions(
+            self.stopped.clone(),
+            self.pending_deletions.clone(),
+            handles,
+        )
+    }
     fn process(&mut self, doc: &mut Document, test: bool) -> Result<()> {
+        self.check_cancel()?;
         let pdf = PortablePdf::new(&self.app_dir);
         let llm = Ollama::selected(&self.config, &self.app_dir)?;
-        let _cancellation = CancellationBridge::new(
-            self.stopped.clone(),
-            vec![pdf.cancellation_handle(), llm.cancellation_handle()],
-        );
+        let _cancellation =
+            self.cancellation_bridge(vec![pdf.cancellation_handle(), llm.cancellation_handle()]);
         self.process_with_backends(doc, test, &pdf, &llm)
     }
 
@@ -1378,10 +1447,8 @@ impl Worker {
         config.validate()?;
         let pdf = PortablePdf::new(&self.app_dir);
         let llm = Ollama::selected(&config, &self.app_dir)?;
-        let _cancellation = CancellationBridge::new(
-            self.stopped.clone(),
-            vec![pdf.cancellation_handle(), llm.cancellation_handle()],
-        );
+        let _cancellation =
+            self.cancellation_bridge(vec![pdf.cancellation_handle(), llm.cancellation_handle()]);
         self.test_with_config_and_backends(path, config, &pdf, &llm)
     }
 
@@ -1469,7 +1536,9 @@ impl Worker {
             }
             Command::Refresh => self.refresh_index(),
             Command::DiscoverModels => {
-                let models = Ollama::selected(&self.config, &self.app_dir)?.models()?;
+                let client = Ollama::selected(&self.config, &self.app_dir)?;
+                let _cancellation = self.cancellation_bridge(vec![client.cancellation_handle()]);
+                let models = client.models()?;
                 let _ = self.events.send(Event::Models(models));
             }
             Command::LoadChat(id) => self.chat_update(&id, false, None)?,
@@ -1493,10 +1562,9 @@ impl Worker {
                         &document.corrected_pages
                     };
                     let client = Ollama::selected(&self.config, &self.app_dir)?;
-                    let _cancellation = CancellationBridge::new(
-                        self.stopped.clone(),
-                        vec![client.cancellation_handle()],
-                    );
+                    self.check_cancel()?;
+                    let _cancellation =
+                        self.cancellation_bridge(vec![client.cancellation_handle()]);
                     let summary = client.detailed_summary(pages)?;
                     self.check_cancel()?;
                     document.metadata.as_mut().unwrap().detailed_summary = summary;
@@ -2105,6 +2173,7 @@ mod tests {
                 store,
                 events,
                 stopped: Arc::new(AtomicBool::new(false)),
+                pending_deletions: Arc::new(AtomicUsize::new(0)),
                 paused: false,
                 directories,
                 stable: HashMap::new(),
@@ -2555,6 +2624,188 @@ mod tests {
                 assert_eq!(worker.store.operations()?[0].status, "aborted");
             }
             assert_eq!(fs::read(&destination)?, pdf_bytes('R'));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deletion_interrupts_waiting_model_io_and_preserves_completed_stages() -> Result<()> {
+        use std::{io::Read, net::TcpListener};
+
+        let (_temporary, mut worker) = worker()?;
+        let source = worker.config.inbox.path.join("processing.pdf");
+        fs::write(&source, pdf_bytes('Q'))?;
+        discover(&mut worker)?;
+        let mut doc = worker.store.documents()?.remove(0);
+        doc.pages = vec![page()];
+        doc.attempts = 2;
+        worker.store.save(&doc)?;
+        worker.config.general.setup_complete = true;
+        worker.config.ocr.llm_correction = false;
+        worker.config.ocr.replace_pdf_text_layer = false;
+        worker.config.ollama.analysis_model = "mock-local".into();
+        worker.config.ollama.retries = 0;
+        worker.config.ollama.timeout_seconds = 30;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        worker.config.ollama.base_url = format!("http://{}", listener.local_addr()?);
+        let (started, ready) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.read_exact(&mut [0]).unwrap();
+            started.send(()).unwrap();
+            // Deliberately never send headers; cancellation must not await the 30s timeout.
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        });
+        let pending = worker.pending_deletions.clone();
+        let (events, receiver) = mpsc::channel();
+        worker.events = events;
+        let (sender, commands) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            worker.run(commands)?;
+            Ok::<_, anyhow::Error>(worker)
+        });
+        let result = (|| -> Result<()> {
+            ready.recv_timeout(Duration::from_secs(5))?;
+            sender.send(Command::Pause(true))?;
+            // A rejected deletion must also yield promptly and leave the source untouched.
+            assert!(queue_job(
+                &sender,
+                &pending,
+                Command::DeleteInbox {
+                    id: "unknown".into(),
+                    path: source.clone(),
+                    hash: doc.current_hash.clone(),
+                }
+            ));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Event::Snapshot {
+                    documents,
+                    paused: true,
+                    ..
+                } = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))?
+                    && pending.load(Ordering::Acquire) == 0
+                    && documents
+                        .iter()
+                        .any(|d| d.id == doc.id && d.status == "queued")
+                {
+                    return Ok(());
+                }
+            }
+        })();
+        let _ = sender.send(Command::Exit);
+        let _ = release.send(());
+        server.join().unwrap();
+        let worker = thread.join().unwrap()?;
+        result?;
+        let retained = worker.find(&doc.id)?;
+        assert_eq!(retained.status, "queued");
+        assert_eq!(retained.attempts, 2);
+        assert_eq!(retained.pages.len(), 1);
+        assert!(retained.metadata.is_none());
+        assert_eq!(fs::read(&source)?, pdf_bytes('Q'));
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_deletions_cancel_backends_without_stopping_the_engine() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(AtomicUsize::new(1));
+        let pdf = Arc::new(AtomicBool::new(false));
+        let llm = Arc::new(AtomicBool::new(false));
+        let mut bridge = CancellationBridge::with_pending_deletions(
+            stopped.clone(),
+            pending.clone(),
+            vec![pdf.clone(), llm.clone()],
+        );
+        bridge.thread.take().unwrap().join().unwrap();
+        assert!(pdf.load(Ordering::Acquire));
+        assert!(llm.load(Ordering::Acquire));
+        assert!(!stopped.load(Ordering::Acquire));
+        assert_eq!(pending.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn queued_user_actions_are_drained_before_background_processing() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        let source = worker.config.inbox.path.join("queued.pdf");
+        fs::write(&source, pdf_bytes('Q'))?;
+        discover(&mut worker)?;
+        worker.config.general.setup_complete = true;
+        let doc = worker.store.documents()?.remove(0);
+        let (sender, commands) = mpsc::channel();
+        sender.send(Command::Refresh)?;
+        sender.send(Command::Pause(true))?;
+        sender.send(Command::Exit)?;
+        worker.run(commands)?;
+        let retained = worker.find(&doc.id)?;
+        assert_eq!(retained.status, "queued");
+        assert_eq!(retained.attempts, 0);
+        assert!(retained.pages.is_empty());
+        assert_eq!(fs::read(&source)?, pdf_bytes('Q'));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_deletion_commands_release_the_interrupt_and_disconnected_jobs_do_not_leak_it()
+    -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        let (sender, commands) = mpsc::channel();
+        for id in ["missing-one", "missing-two"] {
+            assert!(queue_job(
+                &sender,
+                &worker.pending_deletions,
+                Command::ForgetHistory(id.into())
+            ));
+        }
+        assert_eq!(worker.pending_deletions.load(Ordering::Acquire), 2);
+        sender.send(Command::Exit)?;
+        worker.run(commands)?;
+        assert_eq!(worker.pending_deletions.load(Ordering::Acquire), 0);
+        assert!(!queue_job(
+            &sender,
+            &worker.pending_deletions,
+            Command::ForgetHistory("disconnected".into())
+        ));
+        assert_eq!(worker.pending_deletions.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn inbox_deletion_is_independent_of_processing_status() -> Result<()> {
+        for status in [
+            "queued",
+            "retry_pending",
+            "failed",
+            "OCR",
+            "extracting_text",
+            "correcting",
+            "analyzing",
+            "rewriting",
+            "ready_to_file",
+            "duplicate",
+        ] {
+            let (_temporary, mut worker) = worker()?;
+            let source = worker.config.inbox.path.join("delete.pdf");
+            fs::write(&source, pdf_bytes('D'))?;
+            discover(&mut worker)?;
+            let mut doc = worker.store.documents()?.remove(0);
+            doc.status = status.into();
+            doc.pages = vec![page()];
+            worker.store.save(&doc)?;
+            worker.delete_inbox(&doc.id, Path::new(&doc.path), &doc.current_hash, |path| {
+                fs::remove_file(path)?;
+                Ok(())
+            })?;
+            let deleted = worker.find(&doc.id)?;
+            assert_eq!(deleted.status, "deleted", "{status}");
+            assert_eq!(deleted.pages.len(), 1);
+            assert!(!source.exists());
         }
         Ok(())
     }

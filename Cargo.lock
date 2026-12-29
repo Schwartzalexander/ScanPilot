@@ -4039,7 +4039,7 @@ dependencies = [
 
 [[package]]
 name = "scanpilot"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4059,6 +4059,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "tracing-appender",

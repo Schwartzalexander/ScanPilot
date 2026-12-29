@@ -6,13 +6,15 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use reqwest::{Url, blocking::Client};
+use reqwest::{Client, Url};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+#[cfg(test)]
+use std::io::Read;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{Read, Write},
+    io::Write,
     net::{IpAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{
@@ -297,19 +299,23 @@ impl Ollama {
                 Some(body) => client.post(Self::endpoint(base_url, endpoint)).json(body),
                 None => client.get(Self::endpoint(base_url, endpoint)),
             };
-            match request.send() {
-                Ok(response) => {
-                    let status = response.status();
-                    let retry = status.as_u16() == 429 || status.is_server_error();
-                    let mut bytes = Vec::new();
-                    response
-                        .take(16 * 1024 * 1024 + 1)
-                        .read_to_end(&mut bytes)
-                        .context("Read Ollama response")?;
+            let response = crate::http::cancellable(&self.cancelled, async {
+                let mut response = request.send().await?;
+                let status = response.status();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response.chunk().await.context("Read Ollama response")? {
                     ensure!(
-                        bytes.len() <= 16 * 1024 * 1024,
+                        chunk.len() <= (16 * 1024 * 1024_usize).saturating_sub(bytes.len()),
                         "Ollama response exceeded 16 MB"
                     );
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok((status, bytes))
+            });
+            self.check_cancelled()?;
+            match response {
+                Ok((status, bytes)) => {
+                    let retry = status.as_u16() == 429 || status.is_server_error();
                     self.check_cancelled()?;
                     if status.is_success() {
                         return serde_json::from_slice(&bytes)
@@ -461,7 +467,11 @@ impl Ollama {
 
     pub fn models(&self) -> Result<Vec<String>> {
         if let Transport::Codex(codex) = &self.transport {
-            return Ok(codex.models()?.into_iter().map(|model| model.id).collect());
+            return Ok(codex
+                .models_with_cancel(&self.cancelled)?
+                .into_iter()
+                .map(|model| model.id)
+                .collect());
         }
         let value = self.http_json("tags", None)?;
         let values = value["models"]
@@ -570,7 +580,7 @@ impl Ollama {
     pub fn supports_vision(&self) -> Result<bool> {
         if let Transport::Codex(codex) = &self.transport {
             return codex
-                .models()?
+                .models_with_cancel(&self.cancelled)?
                 .iter()
                 .find(|model| model.id == self.correction_model.model)
                 .map(|model| model.vision)

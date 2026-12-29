@@ -102,6 +102,15 @@ fn client(timeout: u64) -> Result<Client> {
         .build()
         .context("Create OpenAI HTTPS client")
 }
+fn model_client(timeout: u64) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(timeout))
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent(concat!("ScanPilot/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("Create OpenAI model HTTPS client")
+}
 fn json_response(response: Response) -> Result<Value> {
     let status = response.status();
     ensure!(
@@ -187,6 +196,7 @@ fn credentials(app_dir: &Path, http: &Client) -> Result<Tokens> {
     cache.insert(path, tokens.clone());
     Ok(tokens)
 }
+#[cfg(test)]
 fn authorized(http: &Client, url: &str, tokens: &Tokens) -> reqwest::blocking::RequestBuilder {
     http.get(url)
         .bearer_auth(&tokens.access_token)
@@ -364,6 +374,7 @@ pub fn login(app_dir: &Path, cancelled: &AtomicBool) -> Result<()> {
 
 pub struct Codex {
     client: Client,
+    model_client: reqwest::Client,
     app_dir: PathBuf,
     models: OnceLock<Vec<CodexModel>>,
 }
@@ -378,24 +389,56 @@ pub(crate) struct QuestionResponse {
 impl Codex {
     pub fn new(app_dir: &Path, timeout: u64) -> Result<Self> {
         Ok(Self {
-            client: client(timeout)?,
+            // Finish any token rotation atomically, even when a model task is cancelled.
+            client: client(timeout.min(30))?,
+            model_client: model_client(timeout)?,
             app_dir: app_dir.to_owned(),
             models: OnceLock::new(),
         })
     }
     pub fn models(&self) -> Result<Vec<CodexModel>> {
+        self.models_with_cancel(&AtomicBool::new(false))
+    }
+    pub(crate) fn models_with_cancel(&self, cancelled: &AtomicBool) -> Result<Vec<CodexModel>> {
+        ensure!(
+            !cancelled.load(Ordering::Acquire),
+            "Model request cancelled"
+        );
         if let Some(models) = self.models.get() {
             return Ok(models.clone());
         }
         let tokens = credentials(&self.app_dir, &self.client)?;
-        let response = authorized(
-            &self.client,
-            &format!("{BASE}/models?client_version={MODEL_PROTOCOL_VERSION}"),
-            &tokens,
-        )
-        .send()
-        .map_err(|_| anyhow::anyhow!("Cannot load ChatGPT models; check your connection"))?;
-        let models = parse_models(json_response(response)?)?;
+        let value = crate::http::cancellable(cancelled, async {
+            let mut response = self
+                .model_client
+                .get(format!(
+                    "{BASE}/models?client_version={MODEL_PROTOCOL_VERSION}"
+                ))
+                .bearer_auth(&tokens.access_token)
+                .header("ChatGPT-Account-Id", &tokens.account_id)
+                .header("originator", "scanpilot")
+                .send()
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("Cannot load ChatGPT models; check your connection")
+                })?;
+            ensure!(
+                response.status().is_success(),
+                "OpenAI request failed (HTTP {}). Check your account, plan and usage limits; reconnect if authorization expired.",
+                response.status().as_u16()
+            );
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.context("Read OpenAI response")? {
+                ensure!(
+                    chunk.len() <= MAX_RESPONSE.saturating_sub(bytes.len()),
+                    "OpenAI response exceeded 16 MiB"
+                );
+                bytes.extend_from_slice(&chunk);
+            }
+            serde_json::from_slice(&bytes)
+                .map_err(|_| anyhow::anyhow!("Invalid OpenAI JSON response"))
+        })?;
+        let models = parse_models(value)?;
         let _ = self.models.set(models.clone());
         Ok(models)
     }
@@ -437,7 +480,7 @@ impl Codex {
             !cancelled.load(Ordering::Acquire),
             "Model request cancelled"
         );
-        let models = self.models()?;
+        let models = self.models_with_cancel(cancelled)?;
         let model = models.iter().find(|model| model.id == selection.model)
             .context("Selected model is not available for this ChatGPT account; reload models in settings")?;
         ensure!(
@@ -457,7 +500,7 @@ impl Codex {
             body.as_object_mut().unwrap().remove("reasoning");
         }
         send_response(
-            &self.client,
+            &self.model_client,
             &format!("{BASE}/responses"),
             &tokens,
             &body,
@@ -466,7 +509,7 @@ impl Codex {
     }
 }
 fn send_response(
-    http: &Client,
+    http: &reqwest::Client,
     endpoint: &str,
     tokens: &Tokens,
     body: &Value,
@@ -479,7 +522,7 @@ fn send_response(
     // The Codex backend expects compression for larger requests (page images).
     let compressed = zstd::stream::encode_all(serde_json::to_vec(body)?.as_slice(), 3)
         .context("Compress ChatGPT request")?;
-    let response = http
+    let request = http
         .post(endpoint)
         .bearer_auth(&tokens.access_token)
         .header("ChatGPT-Account-Id", &tokens.account_id)
@@ -487,16 +530,43 @@ fn send_response(
         .header("Accept", "text/event-stream")
         .header("Content-Type", "application/json")
         .header("Content-Encoding", "zstd")
-        .body(compressed)
-        .send()
-        .map_err(|_| anyhow::anyhow!("ChatGPT connection/timeout error"))?;
-    let status = response.status();
-    ensure!(
-        status.is_success(),
-        "ChatGPT request failed (HTTP {}). Check model/reasoning availability, plan limits and connection; reconnect on HTTP 401/403.",
-        status.as_u16()
-    );
-    read_events(response, cancelled, body["tool_choice"] == "auto")
+        .body(compressed);
+    crate::http::cancellable(cancelled, async {
+        let mut response = request
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("ChatGPT connection/timeout error"))?;
+        let status = response.status();
+        ensure!(
+            status.is_success(),
+            "ChatGPT request failed (HTTP {}). Check model/reasoning availability, plan limits and connection; reconnect on HTTP 401/403.",
+            status.as_u16()
+        );
+        let mut total = 0;
+        let mut pending = Vec::new();
+        let mut event = String::new();
+        while let Some(chunk) = response.chunk().await.context("Read ChatGPT stream")? {
+            ensure!(
+                chunk.len() <= MAX_RESPONSE.saturating_sub(total),
+                "ChatGPT response exceeded 16 MiB"
+            );
+            total += chunk.len();
+            pending.extend_from_slice(&chunk);
+            let mut consumed = 0;
+            while let Some(end) = pending[consumed..].iter().position(|&b| b == b'\n') {
+                let end = consumed + end + 1;
+                let line = std::str::from_utf8(&pending[consumed..end])
+                    .context("Invalid ChatGPT stream encoding")?;
+                if let Some(result) = stream_event(&mut event, line, body["tool_choice"] == "auto")?
+                {
+                    return Ok(result);
+                }
+                consumed = end;
+            }
+            pending.drain(..consumed);
+        }
+        bail!("ChatGPT stream ended without a completed response")
+    })
 }
 fn parse_models(value: Value) -> Result<Vec<CodexModel>> {
     let listed = value["models"]
@@ -566,6 +636,7 @@ fn enable_question_research(body: &mut Value) {
     body["include"] = json!(["web_search_call.action.sources"]);
 }
 
+#[cfg(test)]
 fn read_events(
     reader: impl Read,
     cancelled: &AtomicBool,
@@ -590,31 +661,43 @@ fn read_events(
             count > 0,
             "ChatGPT stream ended without a completed response"
         );
-        let line = std::str::from_utf8(&bytes)
-            .context("Invalid ChatGPT stream encoding")?
-            .trim_end_matches(['\r', '\n']);
-        if let Some(data) = line.strip_prefix("data:") {
-            if !event.is_empty() {
-                event.push('\n');
-            }
-            event.push_str(data.strip_prefix(' ').unwrap_or(data));
-        } else if line.is_empty() && !event.is_empty() {
-            ensure!(
-                event != "[DONE]",
-                "ChatGPT stream ended without a completed response"
-            );
-            let value: Value = serde_json::from_str(&event)
-                .map_err(|_| anyhow::anyhow!("Invalid ChatGPT stream event"))?;
-            event.clear();
-            match value["type"].as_str() {
-                Some("response.completed") => return completed_text(&value["response"], research),
-                Some("response.failed" | "response.incomplete" | "error") => bail!(
-                    "ChatGPT response failed or was incomplete; no partial output was accepted"
-                ),
-                _ => {}
-            }
+        let line = std::str::from_utf8(&bytes).context("Invalid ChatGPT stream encoding")?;
+        if let Some(result) = stream_event(&mut event, line, research)? {
+            return Ok(result);
         }
     }
+}
+
+fn stream_event(
+    event: &mut String,
+    line: &str,
+    research: bool,
+) -> Result<Option<QuestionResponse>> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if let Some(data) = line.strip_prefix("data:") {
+        if !event.is_empty() {
+            event.push('\n');
+        }
+        event.push_str(data.strip_prefix(' ').unwrap_or(data));
+    } else if line.is_empty() && !event.is_empty() {
+        ensure!(
+            event != "[DONE]",
+            "ChatGPT stream ended without a completed response"
+        );
+        let value: Value = serde_json::from_str(event)
+            .map_err(|_| anyhow::anyhow!("Invalid ChatGPT stream event"))?;
+        event.clear();
+        match value["type"].as_str() {
+            Some("response.completed") => {
+                return completed_text(&value["response"], research).map(Some);
+            }
+            Some("response.failed" | "response.incomplete" | "error") => {
+                bail!("ChatGPT response failed or was incomplete; no partial output was accepted")
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 fn completed_text(response: &Value, research: bool) -> Result<QuestionResponse> {
     ensure!(
@@ -736,6 +819,64 @@ fn collect_source(value: &Value, sources: &mut Vec<(String, String)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_stream_returns_without_waiting_for_the_connection_to_close() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = format!("http://{}/responses", listener.local_addr()?);
+        let (release, released) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                headers.extend_from_slice(&byte);
+            }
+            let length: usize = String::from_utf8_lossy(&headers)
+                .lines()
+                .find_map(|line| {
+                    line.to_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse().unwrap())
+                })
+                .unwrap();
+            stream.read_exact(&mut vec![0; length]).unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n").unwrap();
+            let completed = json!({"type":"response.completed","response":{"status":"completed","output":[
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Grüße"}]}]}});
+            // Deliberately split every UTF-8 character and event delimiter across HTTP chunks.
+            for byte in format!("data: {completed}\r\n\r\n").as_bytes() {
+                write!(stream, "1\r\n").unwrap();
+                stream.write_all(&[*byte]).unwrap();
+                stream.write_all(b"\r\n").unwrap();
+            }
+            let _ = released.recv_timeout(Duration::from_secs(5));
+        });
+        let tokens = Tokens {
+            access_token: "synthetic-access".into(),
+            refresh_token: "synthetic-refresh".into(),
+            id_token: String::new(),
+            expires_in: 3600,
+            expires_at: 0,
+            account_id: "synthetic-account".into(),
+        };
+        let result = send_response(
+            &model_client(2)?,
+            &endpoint,
+            &tokens,
+            &json!({"tool_choice":"none"}),
+            &AtomicBool::new(false),
+        );
+        let _ = release.send(());
+        server.join().unwrap();
+        assert_eq!(result?.text, "Grüße");
+        Ok(())
+    }
+
     #[test]
     #[ignore = "Uses Windows Credential Manager with synthetic credentials and temporary profiles only"]
     fn windows_credentials_are_profile_scoped_refresh_only_and_disconnect_clears_cache() {
@@ -881,7 +1022,7 @@ mod tests {
             &json!({"type":"object"}),
         );
         let answer = send_response(
-            &http,
+            &model_client(5).unwrap(),
             &format!("{base}/responses"),
             &tokens,
             &body,
@@ -902,7 +1043,7 @@ mod tests {
         );
         enable_question_research(&mut research_body);
         let answer = send_response(
-            &http,
+            &model_client(5).unwrap(),
             &format!("{base}/responses"),
             &tokens,
             &research_body,

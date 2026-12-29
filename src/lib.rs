@@ -5,6 +5,7 @@ pub mod correction;
 pub mod embedding;
 pub mod engine;
 pub mod filing;
+mod http;
 pub mod index;
 pub mod llm;
 pub mod model;

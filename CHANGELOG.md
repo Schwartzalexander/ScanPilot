@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.3 — Responsive inbox deletion
+
+- Let confirmed deletions interrupt background OCR/AI work safely instead of waiting for a long-running job; retain completed stages without consuming a retry.
+- Cancel waiting Ollama and ChatGPT model HTTP requests, including response streams, rather than waiting for their network timeout.
+- Process all queued user actions before starting another background job, so multi-file deletion is not interleaved with OCR.
+- Preserve confirmation, file-identity, input-folder and interrupted-operation checks, Recycle Bin recovery, and saved document history.
+- Add regression coverage for deletion dialogs, processing states, cancellation and command scheduling.
+
 ## 0.15.2 — Readable hints and clearer naming defaults
 
 - Rename the filename settings category to “Dateinamen – Standardwerte für neue Profile” and provide the matching English label without changing the profile-table heading.
