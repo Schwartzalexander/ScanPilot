@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.1 — Clearer confirmation and settings controls
+
+- Show the backup-retention notice at normal text size and display readable Windows paths without extended-length prefixes in deletion confirmations.
+- Draw the green completion checkmark as a vector graphic, independent of installed font glyphs.
+- Use radio buttons for the mutually exclusive Local LLM and ChatGPT/Codex provider choices.
+
 ## 0.14.0 — Inbox processing status
 
 - Add an inbox Status column between OCR and Move, with an inline spinner and short, localized processing phase.

@@ -2711,10 +2711,10 @@ impl App {
             } else {
                 "The selected PDFs will be moved from the inbox to the Windows Recycle Bin. Their saved OCR, summaries and chats remain in history. Restore files using the Recycle Bin if needed."
             }));
-            ui.small(tr("Original PDF backups and recovery checkpoints are retained in ScanPilot's backup folder."));
+            ui.label(tr("Original PDF backups and recovery checkpoints are retained in ScanPilot's backup folder."));
             ui.label(format!("{}: {}", tr("Selected entries"), request.documents.len()));
             egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                for doc in &request.documents { ui.monospace(&doc.path); }
+                for doc in &request.documents { ui.monospace(clean_path(&doc.path)); }
             });
             ui.horizontal(|ui| {
                 cancel = ui.button(tr("Cancel")).clicked();
@@ -3439,12 +3439,12 @@ impl App {
             1 => {
                 ui.horizontal(|ui| {
                     ui.label(tr("LLM provider"));
-                    ui.selectable_value(
+                    ui.radio_value(
                         &mut self.draft.provider,
                         LlmProvider::Local,
                         tr("Local LLM"),
                     );
-                    ui.selectable_value(
+                    ui.radio_value(
                         &mut self.draft.provider,
                         LlmProvider::Codex,
                         "ChatGPT/Codex",
@@ -3995,7 +3995,17 @@ fn processing_status_cell(ui: &mut egui::Ui, document: &Document) {
                     .on_hover_text(&tooltip);
             }
             StatusIndicator::Complete => {
-                ui.colored_label(egui::Color32::from_rgb(46, 160, 67), "✓");
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                ui.painter().add(egui::Shape::line(
+                    vec![
+                        rect.min + egui::vec2(2.0, 8.0),
+                        rect.min + egui::vec2(6.0, 12.0),
+                        rect.min + egui::vec2(14.0, 3.0),
+                    ],
+                    egui::Stroke::new(2.5_f32, egui::Color32::from_rgb(46, 160, 67)),
+                ));
+                response.on_hover_text(&tooltip);
             }
             StatusIndicator::Attention => {
                 ui.colored_label(egui::Color32::from_rgb(220, 140, 35), "!");
@@ -5948,7 +5958,8 @@ mod tests {
             let mut app = test_app(dir.path().to_owned());
             let (sender, commands) = mpsc::channel();
             app.engine.sender = sender;
-            let doc = Document::new(&dir.path().join("Synthetic.pdf"), "fixture".into());
+            let mut doc = Document::new(&dir.path().join("Synthetic.pdf"), "fixture".into());
+            doc.path = r"\\?\D:\Cloud\ScanSnap\Synthetic.pdf".into();
             let request = DeleteRequest {
                 documents: vec![doc],
                 history,
@@ -5963,6 +5974,18 @@ mod tests {
             frame(&mut app, vec![]);
             let output = frame(&mut app, vec![]);
             let texts = rendered_text(output.clone());
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text == r"D:\Cloud\ScanSnap\Synthetic.pdf")
+            );
+            assert!(!texts.iter().any(|text| text.contains(r"\\?\")));
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Text(text)
+                    if text.galley.text() == tr("Original PDF backups and recovery checkpoints are retained in ScanPilot's backup folder.")
+                        && text.galley.job.sections.iter().all(|section|
+                            section.format.font_id.size >= egui::TextStyle::Body.resolve(&ctx.style()).size)
+            )));
             assert!(
                 texts
                     .iter()
@@ -6159,16 +6182,18 @@ mod tests {
         let texts = rendered_text(output.clone());
         assert!(texts.iter().any(|text| text == "fertig"));
         assert!(output.shapes.iter().any(|shape| matches!(
-            &shape.shape, egui::Shape::Text(text)
-                if text.galley.text() == "✓" && text.galley.job.sections.iter().any(|section|
-                    section.format.color == egui::Color32::from_rgb(46, 160, 67))
+            &shape.shape, egui::Shape::Path(path)
+                if path.points.len() == 3
+                    && path.stroke.color == egui::epaint::ColorMode::Solid(egui::Color32::from_rgb(46, 160, 67))
+                    && path.stroke.width == 2.5
+                    && path.points[0].x < path.points[1].x
+                    && path.points[1].x < path.points[2].x
+                    && path.points[0].y < path.points[1].y
+                    && path.points[2].y < path.points[0].y
         )));
-        assert!(
-            !output
-                .shapes
-                .iter()
-                .any(|shape| matches!(&shape.shape, egui::Shape::Path(_)))
-        );
+        assert!(!output.shapes.iter().any(
+            |shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "✓")
+        ));
     }
 
     #[test]
@@ -6448,6 +6473,63 @@ mod tests {
             discover_installed_models(&config, dir.path()).unwrap(),
             local_model_names(dir.path())
         );
+    }
+
+    #[test]
+    fn provider_radio_buttons_switch_exclusively_and_preserve_model_choices() {
+        set_language("en");
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        app.settings_category = 1;
+        app.draft.provider = LlmProvider::Local;
+        app.draft.ollama.analysis_model = "retained-local".into();
+        app.draft.codex.analysis.model = "retained-cloud".into();
+        app.codex_settings.checked = true;
+        app.codex_settings.connected = Some(false);
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, events| {
+            ctx.run(raw_frame(1440.0, 1200.0, events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.settings_fields(ui));
+            })
+        };
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        let radio_centers: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) if circle.radius > 4.0 && circle.center.y < 40.0 => {
+                    Some(circle.center)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            radio_centers.len(),
+            2,
+            "Both providers must have circular radio controls"
+        );
+        frame(
+            &mut app,
+            pointer_click(radio_centers[1], egui::PointerButton::Primary),
+        );
+        assert_eq!(app.draft.provider, LlmProvider::Codex);
+        let output = frame(&mut app, vec![]);
+        assert!(
+            !rendered_text(output.clone())
+                .iter()
+                .any(|text| text == "Ollama base URL")
+        );
+        frame(
+            &mut app,
+            pointer_click(
+                text_position(&output, "Local LLM"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert_eq!(app.draft.provider, LlmProvider::Local);
+        assert_eq!(app.draft.ollama.analysis_model, "retained-local");
+        assert_eq!(app.draft.codex.analysis.model, "retained-cloud");
     }
 
     #[test]
