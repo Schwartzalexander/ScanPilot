@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.1 — Retain completed Codex stream output
+
+- Fix “ChatGPT returned no text” when Codex sends answers and web sources in `response.output_item.done` events and only metadata or an empty output array in `response.completed`.
+- Preserve output ordering and source links without duplicating text when a final output snapshot is also supplied.
+- Still require successful response completion; reject deltas-only, failed, incomplete, refused, conflicting or unexpected tool output without accepting partial answers or exposing private output in errors.
+
 ## 0.12.0 — Contextual explanations and optional web research
 
 - Let document questions use clearly distinguished general knowledge and derive explanations, conditional options and practical next steps beyond the document.

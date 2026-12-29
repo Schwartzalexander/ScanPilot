@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
@@ -574,6 +574,7 @@ fn read_events(
     let mut reader = BufReader::new(reader);
     let mut total = 0;
     let mut event = String::new();
+    let mut completed_items = BTreeMap::new();
     loop {
         ensure!(
             !cancelled.load(Ordering::Acquire),
@@ -607,7 +608,34 @@ fn read_events(
                 .map_err(|_| anyhow::anyhow!("Invalid ChatGPT stream event"))?;
             event.clear();
             match value["type"].as_str() {
-                Some("response.completed") => return completed_text(&value["response"], research),
+                Some("response.output_item.added") => {
+                    ensure!(
+                        matches!(
+                            value["item"]["type"].as_str(),
+                            Some("reasoning" | "message")
+                        ) || (research && value["item"]["type"] == "web_search_call"),
+                        "ChatGPT returned an unexpected tool/action; response rejected"
+                    );
+                }
+                Some("response.output_item.done") => {
+                    let index = value["output_index"]
+                        .as_u64()
+                        .context("ChatGPT output item has no valid index")?;
+                    ensure!(index < 4096, "ChatGPT returned too many output items");
+                    let item = &value["item"];
+                    validate_output_item(item, research)?;
+                    if let Some(previous) = completed_items.get(&index) {
+                        ensure!(
+                            previous == item,
+                            "ChatGPT returned conflicting completed output items"
+                        );
+                    } else {
+                        completed_items.insert(index, item.clone());
+                    }
+                }
+                Some("response.completed") => {
+                    return complete_stream(&value["response"], completed_items, research);
+                }
                 Some("response.failed" | "response.incomplete" | "error") => bail!(
                     "ChatGPT response failed or was incomplete; no partial output was accepted"
                 ),
@@ -616,6 +644,91 @@ fn read_events(
         }
     }
 }
+
+fn complete_stream(
+    response: &Value,
+    mut completed_items: BTreeMap<u64, Value>,
+    research: bool,
+) -> Result<QuestionResponse> {
+    let mut response = response
+        .as_object()
+        .context("ChatGPT completion has no response object")?
+        .clone();
+    // Codex can send only completion metadata here. Completed item events are
+    // authoritative output too, but never accept them before response.completed.
+    response.entry("status").or_insert(json!("completed"));
+    ensure!(
+        response["status"] == "completed",
+        "ChatGPT response is incomplete"
+    );
+    if let Some(output) = response.get("output") {
+        let output = output
+            .as_array()
+            .context("Invalid ChatGPT completion output")?;
+        ensure!(
+            output.len() <= 4096,
+            "ChatGPT returned too many output items"
+        );
+        for (index, item) in output.iter().enumerate() {
+            validate_output_item(item, research)?;
+            let index = index as u64;
+            if let Some(previous) = completed_items.get(&index) {
+                ensure!(
+                    previous["type"] == item["type"]
+                        && match (previous.get("id"), item.get("id")) {
+                            (Some(before), Some(after)) => before == after,
+                            _ => true,
+                        },
+                    "ChatGPT completion conflicts with streamed output items"
+                );
+            }
+            // A full final snapshot may enrich annotations. Replace rather than
+            // append its copy so answer text and source links are not duplicated.
+            completed_items.insert(index, item.clone());
+        }
+    }
+    response.insert(
+        "output".into(),
+        json!(completed_items.into_values().collect::<Vec<_>>()),
+    );
+    completed_text(&Value::Object(response), research)
+}
+
+fn validate_output_item(item: &Value, research: bool) -> Result<()> {
+    ensure!(
+        item.get("status")
+            .is_none_or(|status| status == "completed"),
+        "ChatGPT output item was incomplete; no partial output was accepted"
+    );
+    match item["type"].as_str() {
+        Some("reasoning") => {}
+        Some("web_search_call") if research => {
+            ensure!(
+                item["status"] == "completed",
+                "ChatGPT web research was incomplete; no answer was accepted"
+            );
+        }
+        Some("message") => {
+            ensure!(
+                item["role"] == "assistant",
+                "Unexpected ChatGPT message role"
+            );
+            for content in item["content"]
+                .as_array()
+                .context("Missing ChatGPT content")?
+            {
+                ensure!(
+                    content["type"] == "output_text",
+                    "ChatGPT refused the request or returned unsupported content"
+                );
+                ensure!(content["text"].is_string(), "Missing ChatGPT output text");
+            }
+        }
+        _ => bail!("ChatGPT returned an unexpected tool/action; response rejected"),
+    }
+    Ok(())
+}
+
 fn completed_text(response: &Value, research: bool) -> Result<QuestionResponse> {
     ensure!(
         response["status"] == "completed",
@@ -628,13 +741,10 @@ fn completed_text(response: &Value, research: bool) -> Result<QuestionResponse> 
     let mut searched = false;
     let mut sources = Vec::new();
     for item in output {
+        validate_output_item(item, research)?;
         match item["type"].as_str() {
             Some("reasoning") => {}
             Some("web_search_call") if research => {
-                ensure!(
-                    item["status"] == "completed",
-                    "ChatGPT web research was incomplete; no answer was accepted"
-                );
                 searched = true;
                 for source in item["action"]["sources"].as_array().into_iter().flatten() {
                     collect_source(source, &mut sources);
@@ -815,7 +925,23 @@ mod tests {
             {"type":"web_search_call","status":"completed","action":{"type":"search","sources":[
                 {"url":"https://www.gesetze-im-internet.de/","title":"Official legislation"}]}},
             {"type":"message","role":"assistant","content":[{"type":"output_text","text":"{\"answer\":\"Researched explanation\"}"}]}]}});
-        let research_sse = format!("data: {researched}\n\n");
+        let mut research_sse = String::new();
+        for (index, item) in researched["response"]["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            research_sse.push_str(&format!(
+                "data: {}\n\n",
+                json!({
+                    "type":"response.output_item.done","output_index":index,"item":item
+                })
+            ));
+        }
+        research_sse.push_str(&format!("data: {}\n\n", json!({
+            "type":"response.completed","response":{"id":"resp_research","status":"completed","output":[]}
+        })));
         let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
         let server = std::thread::spawn(move || {
@@ -1092,6 +1218,170 @@ mod tests {
         assert!(body.get("temperature").is_none());
         assert_eq!(body["input"][0]["content"][1]["type"], "input_image");
     }
+    #[test]
+    fn stream_uses_completed_items_when_terminal_output_is_empty() {
+        let search = json!({"id":"ws_1","type":"web_search_call","status":"completed",
+            "action":{"type":"search","sources":[{"title":"Official city source","url":"https://www.muenchen.de/"}]}});
+        let message = json!({"id":"msg_1","type":"message","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"{\"answer\":\"Synthetic researched answer\"}",
+                "annotations":[{"type":"url_citation","title":"Official city source","url":"https://www.muenchen.de/"}]}]});
+        let events = [
+            json!({"type":"response.created","response":{"id":"resp_1","status":"in_progress","output":[]}}),
+            json!({"type":"response.output_item.done","output_index":1,"item":search}),
+            json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":2,"content_index":0,"delta":"ignored partial text"}),
+            json!({"type":"response.output_item.done","output_index":2,"item":message}),
+            json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}),
+        ];
+        let stream = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>();
+        let answer = read_events(stream.as_bytes(), &AtomicBool::new(false), true).unwrap();
+        assert_eq!(answer.text, "{\"answer\":\"Synthetic researched answer\"}");
+        assert!(answer.searched);
+        assert_eq!(
+            answer.sources,
+            vec![(
+                "Official city source".into(),
+                "https://www.muenchen.de/".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn streamed_items_preserve_order_and_are_not_duplicated_by_final_snapshots() {
+        let first = json!({"id":"msg_0","type":"message","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"first "}]});
+        let second = json!({"id":"msg_1","type":"message","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"second"}]});
+        for terminal in [
+            json!({"id":"resp_1"}),
+            json!({"id":"resp_1","status":"completed","output":[]}),
+            json!({"id":"resp_1","status":"completed","output":[first, second]}),
+        ] {
+            // Index order, not arrival order, defines the answer.
+            let events = [
+                json!({"type":"response.output_item.done","output_index":1,"item":second}),
+                json!({"type":"response.output_item.done","output_index":0,"item":first}),
+                json!({"type":"response.output_item.done","output_index":0,"item":first}),
+                json!({"type":"response.completed","response":terminal}),
+            ];
+            let stream = events
+                .iter()
+                .map(|event| format!("data: {event}\r\n\r\n"))
+                .collect::<String>();
+            let answer = read_events(stream.as_bytes(), &AtomicBool::new(false), false).unwrap();
+            assert_eq!(answer.text, "first second");
+            assert!(!answer.searched && answer.sources.is_empty());
+        }
+    }
+
+    #[test]
+    fn streamed_research_sources_survive_a_final_snapshot_without_the_search_item() {
+        let search = json!({"id":"ws_0","type":"web_search_call","status":"completed",
+            "action":{"sources":[{"url":"https://www.muenchen.de/","title":"City"}]}});
+        let message = json!({"id":"msg_1","type":"message","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"{\"answer\":\"Synthetic answer\"}"}]});
+        // The metadata-only final event need not repeat any of the search data.
+        let stream = [
+            json!({"type":"response.output_item.done","output_index":0,"item":search}),
+            json!({"type":"response.output_item.done","output_index":1,"item":message}),
+            json!({"type":"response.completed","response":{"id":"resp_1","output":[]}}),
+        ]
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect::<String>();
+        let answer = read_events(stream.as_bytes(), &AtomicBool::new(false), true).unwrap();
+        assert!(answer.searched);
+        assert_eq!(
+            answer.sources,
+            vec![("City".into(), "https://www.muenchen.de/".into())]
+        );
+    }
+
+    #[test]
+    fn streamed_output_still_requires_successful_completion_and_never_uses_deltas_alone() {
+        let done = json!({"type":"response.output_item.done","output_index":0,"item":{
+            "id":"msg_0","type":"message","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"PRIVATE_PARTIAL_ANSWER"}]}});
+        for ending in [
+            "",
+            "data: [DONE]\n\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":\"PRIVATE_SERVER_ERROR\"}}\n\n",
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"incomplete\",\"output\":[]}}\n\n",
+        ] {
+            let stream = format!("data: {done}\n\n{ending}");
+            let error = read_events(stream.as_bytes(), &AtomicBool::new(false), true).unwrap_err();
+            assert!(!format!("{error:#}").contains("PRIVATE"));
+        }
+        let stream = format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"PRIVATE_DELTA"}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[]}})
+        );
+        let error = read_events(stream.as_bytes(), &AtomicBool::new(false), true).unwrap_err();
+        assert!(!format!("{error:#}").contains("PRIVATE"));
+        let stream = format!(
+            "data: {done}\n\ndata: {}\n\n",
+            json!({"type":"response.completed","response":{"status":"completed","output":[]}})
+        );
+        assert!(read_events(stream.as_bytes(), &AtomicBool::new(true), true).is_err());
+    }
+
+    #[test]
+    fn terminal_snapshots_cannot_hide_unsafe_incomplete_or_conflicting_streamed_items() {
+        let message = json!({"id":"msg_0","type":"message","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"{\"answer\":\"Valid final answer\"}"}]});
+        let terminal = json!({"type":"response.completed","response":{"status":"completed","output":[message]}});
+        for item in [
+            json!({"type":"function_call","arguments":"PRIVATE_ARGUMENTS"}),
+            json!({"type":"local_shell_call","arguments":"PRIVATE_ARGUMENTS"}),
+            json!({"type":"message","role":"assistant","status":"incomplete","content":[]}),
+            json!({"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"PRIVATE_REFUSAL"}]}),
+            json!({"type":"message","role":"user","content":[{"type":"output_text","text":"PRIVATE"}]}),
+            json!({"type":"web_search_call","status":"failed"}),
+        ] {
+            let stream = format!(
+                "data: {}\n\ndata: {terminal}\n\n",
+                json!({"type":"response.output_item.done","output_index":1,"item":item})
+            );
+            let error = read_events(stream.as_bytes(), &AtomicBool::new(false), true).unwrap_err();
+            assert!(!format!("{error:#}").contains("PRIVATE"));
+        }
+        for research in [false, true] {
+            let stream = format!(
+                "data: {}\n\ndata: {terminal}\n\n",
+                json!({
+                    "type":"response.output_item.added","output_index":1,
+                    "item":{"type":"function_call","arguments":"PRIVATE"}
+                })
+            );
+            assert!(read_events(stream.as_bytes(), &AtomicBool::new(false), research).is_err());
+        }
+        let stream = format!(
+            "data: {}\n\ndata: {terminal}\n\n",
+            json!({
+                "type":"response.output_item.done","output_index":1,
+                "item":{"type":"web_search_call","status":"completed"}
+            })
+        );
+        assert!(read_events(stream.as_bytes(), &AtomicBool::new(false), false).is_err());
+        let mut conflicting = message.clone();
+        conflicting["id"] = json!("different_msg_0");
+        let stream = format!(
+            "data: {}\n\ndata: {terminal}\n\n",
+            json!({"type":"response.output_item.done","output_index":0,"item":conflicting})
+        );
+        assert!(read_events(stream.as_bytes(), &AtomicBool::new(false), true).is_err());
+        let stream = format!(
+            "data: {}\n\ndata: {}\n\ndata: {terminal}\n\n",
+            json!({"type":"response.output_item.done","output_index":0,"item":message}),
+            json!({"type":"response.output_item.done","output_index":0,"item":conflicting})
+        );
+        assert!(read_events(stream.as_bytes(), &AtomicBool::new(false), true).is_err());
+    }
+
     #[test]
     fn stream_requires_completion_and_rejects_tools_refusals_and_partial_output() {
         let cancelled = AtomicBool::new(false);
