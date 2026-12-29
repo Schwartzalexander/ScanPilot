@@ -514,6 +514,10 @@ pub fn tr(text: &str) -> &str {
         "General" => ("Allgemein", "General"),
         "Directories" => ("Ordner", "Directories"),
         "Naming" => ("Dateinamen", "Naming"),
+        "Naming defaults for new profiles" => (
+            "Dateinamen – Standardwerte für neue Profile",
+            "Filenames – Defaults for new profiles",
+        ),
         "OCR & Text Processing" => ("OCR und Textverarbeitung", "OCR & Text Processing"),
         "Notifications" => ("Benachrichtigungen", "Notifications"),
         "Indexing" => ("Indizierung", "Indexing"),

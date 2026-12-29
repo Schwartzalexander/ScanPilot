@@ -23,6 +23,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn configure_hint_text(ctx: &egui::Context) {
+    ctx.all_styles_mut(|style| {
+        let body = style.text_styles[&egui::TextStyle::Body].clone();
+        style.text_styles.insert(egui::TextStyle::Small, body);
+    });
+}
+
 pub fn run(app_dir: PathBuf, config: Config, engine: EngineHandle) -> Result<()> {
     let args = std::env::args().collect::<Vec<_>>();
     let screenshot_output = screenshot_argument(&args)?;
@@ -570,6 +577,7 @@ impl App {
         startup_windows: StartupWindows,
     ) -> Self {
         set_language(&config.general.language);
+        configure_hint_text(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         cc.egui_ctx.set_embed_viewports(false);
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -3165,7 +3173,7 @@ impl App {
                     if self.raw_editor {
                         ui.add(egui::TextEdit::multiline(&mut self.raw_config).code_editor().desired_width(f32::INFINITY).desired_rows(27));
                     } else {
-                        let categories = ["General", "LLM provider", "Directories", "Naming", "OCR & Text Processing", "Notifications", "Indexing", "Advanced", "Prompts"];
+                        let categories = ["General", "LLM provider", "Directories", "Naming defaults for new profiles", "OCR & Text Processing", "Notifications", "Indexing", "Advanced", "Prompts"];
                         ui.horizontal_wrapped(|ui| {
                             for (index, category) in categories.iter().enumerate() {
                                 ui.selectable_value(&mut self.settings_category, index, tr(category));
@@ -4742,6 +4750,35 @@ fn save_diagnostic_screenshot(path: &Path, image: &egui::ColorImage) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hints_use_body_text_size_in_both_themes() {
+        let ctx = egui::Context::default();
+        configure_hint_text(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let style = ctx.style_of(theme);
+            assert_eq!(
+                style.text_styles[&egui::TextStyle::Small],
+                style.text_styles[&egui::TextStyle::Body]
+            );
+        }
+    }
+
+    #[test]
+    fn naming_defaults_label_is_localized_without_changing_profile_header() {
+        set_language("de");
+        assert_eq!(
+            tr("Naming defaults for new profiles"),
+            "Dateinamen – Standardwerte für neue Profile"
+        );
+        assert_eq!(tr("Naming"), "Dateinamen");
+        set_language("en");
+        assert_eq!(
+            tr("Naming defaults for new profiles"),
+            "Filenames – Defaults for new profiles"
+        );
+        assert_eq!(tr("Naming"), "Naming");
+    }
 
     fn test_app(app_dir: PathBuf) -> App {
         let mut config = Config::default();

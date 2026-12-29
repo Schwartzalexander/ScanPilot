@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.2 — Readable hints and clearer naming defaults
+
+- Rename the filename settings category to “Dateinamen – Standardwerte für neue Profile” and provide the matching English label without changing the profile-table heading.
+- Display small hint text at normal body-text size throughout the interface in both light and dark themes.
+- Add regression tests for hint typography and the localized settings label.
+
 ## 0.15.0 — Preview sizing and text copying
 
 - Reset the zoom multiplier when clicking Actual, Fit width or Fit page, including the already selected mode, so each action restores its intended sizing.
