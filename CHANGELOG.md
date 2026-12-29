@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.14.2 — Release notes since 0.11.2
+
+- Add Ctrl+Enter to send document questions while keeping Enter available for multiline input.
+- Expand document questions with optional general explanations and on-demand web research for ChatGPT/Codex, including saved clickable sources and clear disclosure; Ollama remains local-only.
+- Add independent input-folder profiles with per-profile OCR, exclusions, watch behavior, naming rules and destinations. Digital PDFs can use embedded text without OCR or PDF rewriting.
+- Show inline inbox processing phases and completion status, with localized details and preserved table preferences.
+- Improve confirmation readability, Windows path display, completion checkmark rendering and mutually exclusive provider selection.
+
 ## 0.14.1 — Clearer confirmation and settings controls
 
 - Show the backup-retention notice at normal text size and display readable Windows paths without extended-length prefixes in deletion confirmations.
