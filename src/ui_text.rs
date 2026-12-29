@@ -341,6 +341,83 @@ pub fn tr(text: &str) -> &str {
         "Oldest" => ("Älteste zuerst", "Oldest"),
         "Filename" => ("Dateiname", "Filename"),
         "Status" => ("Status", "Status"),
+        "done" => ("fertig", "done"),
+        "Importing" => ("Importieren", "Importing"),
+        "Reading text" => ("Text auslesen", "Reading text"),
+        "Updating PDF" => ("PDF aktualisieren", "Updating PDF"),
+        "Renaming" => ("Umbenennen", "Renaming"),
+        "Finding folder" => ("Zielordner suchen", "Finding folder"),
+        "Retry pending" => ("Wiederholung geplant", "Retry pending"),
+        "File missing" => ("Datei fehlt", "File missing"),
+        "Review needed" => ("Prüfung nötig", "Review needed"),
+        "The document is waiting for processing to start." => (
+            "Das Dokument wartet darauf, dass die Verarbeitung beginnt.",
+            "The document is waiting for processing to start.",
+        ),
+        "The PDF is being imported into the input folder." => (
+            "Die PDF wird in den Eingangsordner importiert.",
+            "The PDF is being imported into the input folder.",
+        ),
+        "Text is being recognized from the PDF pages using local OCR." => (
+            "Der Text auf den PDF-Seiten wird mit lokaler OCR erkannt.",
+            "Text is being recognized from the PDF pages using local OCR.",
+        ),
+        "Embedded text is being extracted from the digital PDF without OCR." => (
+            "Der eingebettete Text der digitalen PDF wird ohne OCR ausgelesen.",
+            "Embedded text is being extracted from the digital PDF without OCR.",
+        ),
+        "AI is checking and correcting the recognized text against the PDF pages." => (
+            "Die KI prüft und korrigiert den erkannten Text anhand der PDF-Seiten.",
+            "AI is checking and correcting the recognized text against the PDF pages.",
+        ),
+        "The model is extracting document information and generating filename suggestions." => (
+            "Das Modell ermittelt die Dokumentinformationen und erstellt Vorschläge für den Dateinamen.",
+            "The model is extracting document information and generating filename suggestions.",
+        ),
+        "The recognized text layer is being written into a protected working copy of the PDF." => (
+            "Die erkannte Textebene wird in eine abgesicherte Arbeitskopie der PDF geschrieben.",
+            "The recognized text layer is being written into a protected working copy of the PDF.",
+        ),
+        "The validated filename is being applied in the input folder with collision protection." => {
+            (
+                "Der geprüfte Dateiname wird im Eingangsordner angewendet. Vorhandene Dateien werden nicht überschrieben.",
+                "The validated filename is being applied in the input folder with collision protection.",
+            )
+        }
+        "Archive folders are being evaluated to determine a suitable destination." => (
+            "Die Archivordner werden ausgewertet, um einen passenden Zielordner zu ermitteln.",
+            "Archive folders are being evaluated to determine a suitable destination.",
+        ),
+        "Processing is complete. A duplicate was found; review it before moving the document." => (
+            "Die Verarbeitung ist abgeschlossen. Ein Duplikat wurde gefunden; bitte vor dem Verschieben prüfen.",
+            "Processing is complete. A duplicate was found; review it before moving the document.",
+        ),
+        "Processing is complete. Review the filename and destination; moving still requires your confirmation." => {
+            (
+                "Die Verarbeitung ist abgeschlossen. Bitte Dateiname und Zielordner prüfen; das Verschieben erfordert weiterhin deine Bestätigung.",
+                "Processing is complete. Review the filename and destination; moving still requires your confirmation.",
+            )
+        }
+        "Processing encountered a problem. An automatic retry is scheduled." => (
+            "Bei der Verarbeitung ist ein Problem aufgetreten. Eine automatische Wiederholung ist geplant.",
+            "Processing encountered a problem. An automatic retry is scheduled.",
+        ),
+        "Processing failed. Review the error and retry when the problem is resolved." => (
+            "Die Verarbeitung ist fehlgeschlagen. Bitte den Fehler prüfen und nach dessen Behebung erneut versuchen.",
+            "Processing failed. Review the error and retry when the problem is resolved.",
+        ),
+        "The PDF can no longer be found at its saved location." => (
+            "Die PDF wurde am gespeicherten Dateipfad nicht mehr gefunden.",
+            "The PDF can no longer be found at its saved location.",
+        ),
+        "Processing finished with a problem. Review the details before moving the document." => (
+            "Die Verarbeitung wurde mit einem Problem beendet. Bitte die Details vor dem Verschieben prüfen.",
+            "Processing finished with a problem. Review the details before moving the document.",
+        ),
+        "Review the document details for its current processing state." => (
+            "Bitte die Dokumentdetails zum aktuellen Verarbeitungszustand prüfen.",
+            "Review the document details for its current processing state.",
+        ),
         "ready_to_file" => ("Ablagebereit", "Ready"),
         "queued" => ("Warteschlange", "Queued"),
         "ocr" => ("Texterkennung", "Text recognition"),

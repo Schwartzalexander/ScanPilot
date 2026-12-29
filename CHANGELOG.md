@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.0 — Inbox processing status
+
+- Add an inbox Status column between OCR and Move, with an inline spinner and short, localized processing phase.
+- Explain each phase in a tooltip and show a green checkmark with “fertig” when processing succeeds; distinguish queued, retry and error states.
+- Preserve saved table preferences when adding the new column; keep the history table unchanged.
+
 ## 0.13.0 — Independent input folder profiles
 
 - Monitor multiple independent PDF input folders with per-profile exclusions, existing-file handling, recursive watching and file-settle times.

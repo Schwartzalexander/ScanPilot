@@ -1,5 +1,8 @@
 //! Native, event-driven review interface. Filesystem mutations are owned by the engine.
-use crate::ui_table::{Column as DocumentColumn, TablePreferences, creation_date, ocr_status};
+use crate::ui_table::{
+    Column as DocumentColumn, StatusIndicator, TablePreferences, creation_date, ocr_status,
+    processing_status,
+};
 use crate::ui_text::{self, set_language, setting_description, tr};
 use crate::{
     config::{Config, FolderProfile, LlmProvider, ModelSelection, TargetMode},
@@ -1920,6 +1923,7 @@ impl App {
                     .map(|d| destination_label(d, &this.config.archive.roots))
                     .unwrap_or_default(),
                 DocumentColumn::Ocr => tr(ocr_status(doc)).into(),
+                DocumentColumn::Status => tr(processing_status(doc).label).into(),
                 DocumentColumn::Move => {
                     let pending = this.operations.iter().any(|op| {
                         op.document_id == doc.id
@@ -2268,6 +2272,9 @@ impl App {
                                 }
                                 DocumentColumn::Created => {
                                     selectable_cell(ui, &creation_date(&doc));
+                                }
+                                DocumentColumn::Status => {
+                                    processing_status_cell(ui, &doc);
                                 }
                                 DocumentColumn::Move => {
                                     let choice = self.choice(&doc).clone();
@@ -3973,6 +3980,35 @@ impl eframe::App for App {
     }
 }
 
+fn processing_status_cell(ui: &mut egui::Ui, document: &Document) {
+    let status = processing_status(document);
+    let tooltip = if let Some(error) = &document.error {
+        format!("{}\n\n{}", tr(status.tooltip), ui_text::status_text(error))
+    } else {
+        tr(status.tooltip).to_owned()
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        match status.indicator {
+            StatusIndicator::Working => {
+                ui.add(egui::Spinner::new().size(14.0))
+                    .on_hover_text(&tooltip);
+            }
+            StatusIndicator::Complete => {
+                ui.colored_label(egui::Color32::from_rgb(46, 160, 67), "✓");
+            }
+            StatusIndicator::Attention => {
+                ui.colored_label(egui::Color32::from_rgb(220, 140, 35), "!");
+            }
+            StatusIndicator::Waiting => {}
+        }
+        ui.add(egui::Label::new(tr(status.label)).truncate())
+            .on_hover_text(&tooltip);
+    })
+    .response
+    .on_hover_text(tooltip);
+}
+
 fn selectable_cell(ui: &mut egui::Ui, text: &str) {
     let mut text = text;
     ui.add(
@@ -5207,7 +5243,7 @@ mod tests {
         let migrated = TablePreferences::load(Some(&storage), false);
         assert!(migrated.valid(false));
         assert_eq!(migrated.weights[0], 0.24);
-        assert_eq!(migrated.weights[5], 0.07);
+        assert_eq!(migrated.weights[6], 0.07);
     }
 
     #[test]
@@ -6084,6 +6120,58 @@ mod tests {
     }
 
     #[test]
+    fn status_cell_renders_inline_spinner_tooltip_and_green_completion() {
+        set_language("de");
+        let mut document = Document::new(Path::new("fixture.pdf"), "fixture".into());
+        document.status = "analyzing".into();
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let frame = |document: &Document, events| {
+            ctx.run(raw_frame(1000.0, 600.0, events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    processing_status_cell(ui, document);
+                });
+            })
+        };
+        frame(&document, vec![]);
+        let output = frame(&document, vec![]);
+        let label = text_position(&output, "Analyse");
+        assert!(
+            output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Path(path)
+                    if path.points.len() > 5 && path.points.iter().all(|p| p.x < label.x)
+            )),
+            "The spinner must appear inline before the status label"
+        );
+        frame(&document, vec![egui::Event::PointerMoved(label)]);
+        let texts = rendered_text(frame(&document, vec![]));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Dokumentinformationen")),
+            "{texts:?}"
+        );
+        document.status = "ready_to_file".into();
+        let output = frame(&document, vec![egui::Event::PointerGone]);
+        let texts = rendered_text(output.clone());
+        assert!(texts.iter().any(|text| text == "fertig"));
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text)
+                if text.galley.text() == "✓" && text.galley.job.sections.iter().any(|section|
+                    section.format.color == egui::Color32::from_rgb(46, 160, 67))
+        )));
+        assert!(
+            !output
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, egui::Shape::Path(_)))
+        );
+    }
+
+    #[test]
     fn inbox_is_a_localized_table_and_ollama_fields_are_visible_once() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(dir.path().to_owned());
@@ -6114,6 +6202,7 @@ mod tests {
                 "New filename",
                 "New path",
                 "OCR",
+                "Status",
                 "Move",
             ] {
                 assert!(
