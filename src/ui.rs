@@ -2,7 +2,7 @@
 use crate::ui_table::{Column as DocumentColumn, TablePreferences, creation_date, ocr_status};
 use crate::ui_text::{self, set_language, setting_description, tr};
 use crate::{
-    config::{Config, LlmProvider, ModelSelection},
+    config::{Config, FolderProfile, LlmProvider, ModelSelection, TargetMode},
     engine::{Command, EngineHandle, Event},
     model::{ChatMessage, CorrectionState, Destination, Document, DocumentValue, Operation},
     platform::{TrayCommand, TrayHandle},
@@ -78,6 +78,13 @@ struct Plan {
 struct DeleteRequest {
     documents: Vec<Document>,
     history: bool,
+}
+
+struct FolderProfileEditor {
+    profile: FolderProfile,
+    is_new: bool,
+    error: Option<String>,
+    confirm_delete: bool,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -408,14 +415,7 @@ fn in_inbox(doc: &Document, config: &Config) -> bool {
     if !path.is_file() || crate::index::is_reparse(path) {
         return false;
     }
-    let (Ok(path), Ok(inbox)) = (path.canonicalize(), config.inbox.path.canonicalize()) else {
-        return false;
-    };
-    if config.inbox.recursive {
-        path.starts_with(inbox)
-    } else {
-        path.parent() == Some(inbox.as_path())
-    }
+    config.profile_for_path(path).is_some()
 }
 
 fn value_copy_entry(value: &DocumentValue) -> (String, &str) {
@@ -513,6 +513,7 @@ struct App {
     about: bool,
     raw_editor: bool,
     settings_category: usize,
+    profile_editor: Option<FolderProfileEditor>,
     plan: Vec<Plan>,
     plan_filing: bool,
     dropped: Vec<PathBuf>,
@@ -630,6 +631,7 @@ impl App {
             about: false,
             raw_editor: false,
             settings_category: 0,
+            profile_editor: None,
             plan: vec![],
             plan_filing: false,
             dropped: vec![],
@@ -937,7 +939,7 @@ impl App {
                     Self::reveal(ctx);
                     self.view = View::Inbox;
                 }
-                TrayCommand::OpenInbox => Self::open(&self.config.inbox.path),
+                TrayCommand::OpenInbox => Self::open(self.config.primary_inbox()),
                 TrayCommand::Pause => self.send(Command::Pause(!self.paused)),
                 TrayCommand::Refresh => self.send(Command::Refresh),
                 TrayCommand::Settings => {
@@ -1167,9 +1169,13 @@ impl App {
 
     fn display_path(&self, path: &str) -> String {
         let mut roots = self.config.archive.roots.clone();
-        if !self.config.inbox.path.as_os_str().is_empty() {
-            roots.push(self.config.inbox.path.clone());
-        }
+        roots.extend(
+            self.config
+                .profiles()
+                .into_iter()
+                .map(|p| p.inbox.path)
+                .filter(|p| !p.as_os_str().is_empty()),
+        );
         relative_path(path, &roots)
     }
 
@@ -1239,7 +1245,7 @@ impl App {
                             ui.close();
                         }
                         if ui.button(tr("Open inbox folder")).clicked() {
-                            Self::open(&self.config.inbox.path);
+                            Self::open(self.config.primary_inbox());
                             ui.close();
                         }
                         if ui.button(tr("Refresh index")).clicked() {
@@ -3037,7 +3043,7 @@ impl App {
                     "{} {} PDF → {}",
                     tr("Import"),
                     self.dropped.len(),
-                    self.config.inbox.path.display()
+                    self.config.primary_inbox().display()
                 ));
                 ui.colored_label(
                     egui::Color32::YELLOW,
@@ -3152,7 +3158,7 @@ impl App {
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    save = ui.button(tr(if setup { "Validate and complete setup" } else { "Validate and save" })).clicked();
+                    save = ui.add_enabled(self.profile_editor.is_none(), egui::Button::new(tr(if setup { "Validate and complete setup" } else { "Validate and save" }))).clicked();
                     cancel = ui.button(tr("Cancel")).clicked();
                     ui.small(tr("Settings apply to future jobs. Existing jobs retain their safe stage boundaries."));
                 });
@@ -3180,7 +3186,9 @@ impl App {
                                 Ok(()) if config.provider == LlmProvider::Codex && self.codex_settings.connected != Some(true) => {
                                     self.errors.push(tr("Link your OpenAI account before saving ChatGPT settings.").into());
                                 }
-                                Ok(()) if config.inbox.path.is_dir() && !config.archive.roots.is_empty() && !config.analysis_model().trim().is_empty() => {
+                                Ok(()) if config.profiles().iter().all(|p| p.inbox.path.is_dir() && (p.target_mode != TargetMode::Fixed || p.fixed_target.is_dir()))
+                                    && (!config.archive.roots.is_empty() || config.profiles().iter().all(|p| p.target_mode == TargetMode::Fixed))
+                                    && !config.analysis_model().trim().is_empty() => {
                                     config_to_save = Some(config);
                                 }
                                 Ok(()) => self.errors.push("Select an existing inbox, at least one archive root, and an analysis model.".into()),
@@ -3202,7 +3210,220 @@ impl App {
                 "Configuration submitted; worker will report validation/save errors.".into();
         } else if !open || cancel {
             self.settings = false;
+            self.profile_editor = None;
             self.codex_settings.cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    fn folder_profiles_table(&mut self, ui: &mut egui::Ui) {
+        self.draft.materialize_profiles();
+        ui.heading(tr("Input folder profiles"));
+        ui.small(tr("Click a row to edit its profile in a separate window."));
+        ui.horizontal(|ui| {
+            if ui.button(tr("Add profile…")).clicked() {
+                let mut profile = FolderProfile::default();
+                profile.inbox.path = PathBuf::new();
+                profile.naming = self.draft.naming.clone();
+                self.profile_editor = Some(FolderProfileEditor { profile, is_new: true, error: None, confirm_delete: false });
+            }
+            if ui.button(tr("Add EV charging invoices…")).clicked() {
+                let mut profile = FolderProfile {
+                    name: tr("EV charging invoices").into(),
+                    perform_ocr: false,
+                    target_mode: TargetMode::Fixed,
+                    ..FolderProfile::default()
+                };
+                profile.inbox.path = PathBuf::new();
+                profile.naming.instructions = "Datum im Format yyyy-MM-dd, gefolgt von Leerzeichen, Bindestrich, Leerzeichen, Anbieter/Ladesäulenbetreiber, Leerzeichen, Bindestrich, Leerzeichen, Gesamtbetrag mit Währung, Leerzeichen, Bindestrich, Leerzeichen, Preis pro kWh mit Währung und Einheit.".into();
+                profile.naming.max_filename_chars = 160;
+                self.profile_editor = Some(FolderProfileEditor { profile, is_new: true, error: None, confirm_delete: false });
+            }
+        });
+        egui::ScrollArea::horizontal()
+            .id_salt("folder-profiles-scroll")
+            .show(ui, |ui| {
+                egui::Grid::new("folder-profiles")
+                    .striped(true)
+                    .spacing([18.0, 10.0])
+                    .show(ui, |ui| {
+                        for label in [
+                            "Profile",
+                            "Input folder",
+                            "OCR",
+                            "Destination",
+                            "Naming",
+                            "Process existing files",
+                            "Watch subdirectories",
+                            "File settle time (seconds)",
+                        ] {
+                            ui.strong(tr(label));
+                        }
+                        ui.end_row();
+                        for profile in &self.draft.folder_profiles {
+                            let mut row = ui.selectable_label(false, &profile.name);
+                            row = row
+                                .union(ui.label(clean_path(&profile.inbox.path.to_string_lossy())));
+                            row = row.union(ui.label(tr(if profile.perform_ocr {
+                                "Yes"
+                            } else {
+                                "No"
+                            })));
+                            row =
+                                row.union(ui.label(if profile.target_mode == TargetMode::Fixed {
+                                    clean_path(&profile.fixed_target.to_string_lossy())
+                                } else {
+                                    tr("Determine archive subfolder").into()
+                                }));
+                            row = row.union(ui.label(tr(
+                                if profile.naming.instructions.trim().is_empty() {
+                                    "Template"
+                                } else {
+                                    "Descriptive rules"
+                                },
+                            )));
+                            row = row.union(ui.label(tr(if profile.inbox.process_existing {
+                                "Yes"
+                            } else {
+                                "No"
+                            })));
+                            row = row.union(ui.label(tr(if profile.inbox.recursive {
+                                "Yes"
+                            } else {
+                                "No"
+                            })));
+                            row = row.union(ui.label(profile.inbox.settle_seconds.to_string()));
+                            let click = ui.interact(
+                                row.rect,
+                                ui.id().with(&profile.id),
+                                egui::Sense::click(),
+                            );
+                            if row.clicked() || click.clicked() {
+                                self.profile_editor = Some(FolderProfileEditor {
+                                    profile: profile.clone(),
+                                    is_new: false,
+                                    error: None,
+                                    confirm_delete: false,
+                                });
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    fn folder_profile_window(&mut self, ctx: &egui::Context) {
+        if !self.settings {
+            self.profile_editor = None;
+            return;
+        }
+        let Some(mut editor) = self.profile_editor.take() else {
+            return;
+        };
+        let mut apply = false;
+        let mut cancel = false;
+        let mut delete = false;
+        let language = self.config.general.language.clone();
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("folder-profile-editor"),
+            egui::ViewportBuilder::default().with_title(tr("Folder profile"))
+                .with_inner_size([820.0, 700.0]).with_min_inner_size([520.0, 400.0]),
+            |ctx, _| {
+                set_language(&language);
+                cancel = ctx.input(|i| i.viewport().close_requested());
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let profile = &mut editor.profile;
+                        ui.heading(tr("Folder profile"));
+                        ui.label(tr("Profile name"));
+                        ui.text_edit_singleline(&mut profile.name);
+                        folder_field(ui, "Input folder", &mut profile.inbox.path);
+                        ui.checkbox(&mut profile.perform_ocr, tr("Perform OCR"));
+                        if !profile.perform_ocr {
+                            ui.small(tr("Reads embedded PDF text only. No OCR, AI correction or text-layer replacement."));
+                        }
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut profile.target_mode, TargetMode::Automatic, tr("Determine archive subfolder"));
+                            ui.selectable_value(&mut profile.target_mode, TargetMode::Fixed, tr("Fixed target folder"));
+                        });
+                        if profile.target_mode == TargetMode::Fixed {
+                            folder_field(ui, "Fixed target folder", &mut profile.fixed_target);
+                            ui.small(tr("Moving still requires confirmation. No automatic filing."));
+                        }
+                        ui.separator();
+                        ui.label(tr("Naming rules (optional)"));
+                        ui.add(egui::TextEdit::multiline(&mut profile.naming.instructions)
+                            .desired_width(f32::INFINITY).desired_rows(4));
+                        ui.small(tr("Describe the complete filename, including separators, date format, amounts and units. Blank uses the template below."));
+                        ui.label(tr("Filename template"));
+                        ui.text_edit_singleline(&mut profile.naming.template);
+                        ui.small("{date}, {description}, {sender}, {subject}, {type}, {reference}, {year}");
+                        ui.label(tr("Date format"));
+                        ui.text_edit_singleline(&mut profile.naming.date_format);
+                        ui.horizontal(|ui| {
+                            ui.label(tr("Maximum filename length"));
+                            ui.add(egui::DragValue::new(&mut profile.naming.max_filename_chars).range(24..=240));
+                            ui.label(tr("Alternative names"));
+                            ui.add(egui::DragValue::new(&mut profile.naming.alternative_count).range(0..=3));
+                        });
+                        ui.separator();
+                        path_list(ui, "Excluded folders", &mut profile.excluded_paths);
+                        ui.small(tr("Excluded subtrees are not monitored or suggested as destinations for this profile."));
+                        ui.checkbox(&mut profile.inbox.process_existing, tr("Process existing files"));
+                        ui.checkbox(&mut profile.inbox.recursive, tr("Watch subdirectories"));
+                        ui.horizontal(|ui| {
+                            ui.label(tr("File settle time (seconds)"));
+                            ui.add(egui::DragValue::new(&mut profile.inbox.settle_seconds).range(1..=86400));
+                        });
+                        if let Some(error) = &editor.error {
+                            ui.colored_label(egui::Color32::LIGHT_RED, error);
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            apply = ui.button(tr("Apply to settings draft")).clicked();
+                            cancel |= ui.button(tr("Cancel")).clicked();
+                        });
+                        ui.small(tr("Changes become active only after saving the main settings window."));
+                        if !editor.is_new {
+                            ui.checkbox(&mut editor.confirm_delete, tr("Remove this profile (files and history are retained)"));
+                            delete = ui.add_enabled(editor.confirm_delete && self.draft.folder_profiles.len() > 1, egui::Button::new(tr("Remove profile"))).clicked();
+                        }
+                    });
+                });
+            },
+        );
+        if delete {
+            self.draft
+                .folder_profiles
+                .retain(|p| p.id != editor.profile.id);
+        } else if apply {
+            let mut candidate = self.draft.clone();
+            if editor.is_new {
+                candidate.folder_profiles.push(editor.profile.clone());
+            } else if let Some(profile) = candidate
+                .folder_profiles
+                .iter_mut()
+                .find(|p| p.id == editor.profile.id)
+            {
+                *profile = editor.profile.clone();
+            }
+            match candidate.validate().and_then(|_| {
+                anyhow::ensure!(
+                    editor.profile.inbox.path.is_dir(),
+                    "Choose an existing input folder"
+                );
+                if editor.profile.target_mode == TargetMode::Fixed {
+                    crate::index::canonical_directory(&editor.profile.fixed_target)?;
+                }
+                Ok(())
+            }) {
+                Ok(()) => self.draft = candidate,
+                Err(error) => {
+                    editor.error = Some(error.to_string());
+                    self.profile_editor = Some(editor);
+                }
+            }
+        } else if !cancel {
+            self.profile_editor = Some(editor);
         }
     }
 
@@ -3303,15 +3524,15 @@ impl App {
                 });
             }
             2 => {
-                folder_field(ui, "Scan inbox", &mut self.draft.inbox.path);
+                self.folder_profiles_table(ui);
+                ui.separator();
                 path_list(ui, "Archive roots", &mut self.draft.archive.roots);
-                path_list(
-                    ui,
-                    "Excluded folders",
-                    &mut self.draft.archive.excluded_paths,
-                );
+                ui.small(tr("Archive roots are shared. Input exclusions and naming are configured per profile."));
             }
             3 => {
+                ui.small(tr(
+                    "Defaults for new folder profiles. Edit existing profiles in Directories.",
+                ));
                 ui.label(tr("Filename template")).on_hover_text(tr(
                     "Combine placeholders with literal text to build filenames.",
                 ));
@@ -3383,7 +3604,7 @@ impl App {
         let keys: &[&str] = match self.settings_category {
             0 => &["general"],
             1 => &["ollama"],
-            2 => &["inbox", "archive"],
+            2 => &[],
             3 => &["naming"],
             4 => &["ocr"],
             5 => &["notifications"],
@@ -3641,6 +3862,7 @@ impl eframe::App for App {
             }
         }
         self.settings_window(ctx);
+        self.folder_profile_window(ctx);
         self.about_window(ctx);
         self.plan_window(ctx);
         self.import_window(ctx);
@@ -4399,6 +4621,7 @@ mod tests {
             about: false,
             raw_editor: false,
             settings_category: 0,
+            profile_editor: None,
             plan: vec![],
             plan_filing: false,
             dropped: vec![],
@@ -6361,6 +6584,129 @@ mod tests {
                 );
             }
         }
+        set_language("de");
+    }
+
+    #[test]
+    fn folder_settings_table_opens_row_editor_and_ev_preset_without_changing_live_config() {
+        set_language("en");
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = test_app(directory.path().to_owned());
+        app.settings_category = 2;
+        app.draft.inbox.recursive = true;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, events| {
+            ctx.run(raw_frame(2000.0, 1000.0, events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.settings_fields(ui));
+            })
+        };
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        for header in [
+            "Input folder profiles",
+            "Profile",
+            "Input folder",
+            "OCR",
+            "Destination",
+            "Naming",
+            "File settle time (seconds)",
+        ] {
+            text_position(&output, header);
+        }
+        let position = text_position(&output, "Determine archive subfolder");
+        frame(
+            &mut app,
+            pointer_click(position, egui::PointerButton::Primary),
+        );
+        let editor = app
+            .profile_editor
+            .as_mut()
+            .expect("Clicking a non-name cell must open its row");
+        assert_eq!(editor.profile.id, "legacy-scan");
+        assert!(editor.profile.inbox.recursive);
+        editor.profile.name = "Unsaved change".into();
+        assert_eq!(app.draft.folder_profiles[0].name, "Scan");
+        assert!(app.config.folder_profiles.is_empty());
+        app.profile_editor = None;
+        let output = frame(&mut app, vec![]);
+        frame(
+            &mut app,
+            pointer_click(
+                text_position(&output, "Add EV charging invoices…"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        let preset = app.profile_editor.as_ref().unwrap();
+        assert!(preset.is_new && !preset.profile.perform_ocr);
+        assert_eq!(preset.profile.target_mode, TargetMode::Fixed);
+        assert!(preset.profile.naming.instructions.contains("kWh"));
+        assert_eq!(app.draft.folder_profiles.len(), 1);
+        set_language("de");
+    }
+
+    #[test]
+    fn profile_editor_applies_only_to_draft_and_cancel_preserves_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = test_app(directory.path().to_owned());
+        app.settings = true;
+        app.config.general.language = "en".into();
+        app.draft.materialize_profiles();
+        let mut profile = app.draft.folder_profiles[0].clone();
+        profile.name = "Edited Scan".into();
+        app.profile_editor = Some(FolderProfileEditor {
+            profile,
+            is_new: false,
+            error: None,
+            confirm_delete: false,
+        });
+        let ctx = egui::Context::default();
+        // Headless fallback exercises the editor controls, not OS window behavior.
+        ctx.set_embed_viewports(true);
+        let frame = |app: &mut App, events| {
+            ctx.run(raw_frame(1000.0, 1000.0, events), |ctx| {
+                app.folder_profile_window(ctx)
+            })
+        };
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        for label in [
+            "Profile name",
+            "Perform OCR",
+            "Naming rules (optional)",
+            "Excluded folders",
+            "Process existing files",
+            "Watch subdirectories",
+        ] {
+            text_position(&output, label);
+        }
+        frame(
+            &mut app,
+            pointer_click(
+                text_position(&output, "Apply to settings draft"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert!(app.profile_editor.is_none());
+        assert_eq!(app.draft.folder_profiles[0].name, "Edited Scan");
+        assert!(app.config.folder_profiles.is_empty());
+        let mut profile = app.draft.folder_profiles[0].clone();
+        profile.name = "Cancelled edit".into();
+        app.profile_editor = Some(FolderProfileEditor {
+            profile,
+            is_new: false,
+            error: None,
+            confirm_delete: false,
+        });
+        let output = frame(&mut app, vec![]);
+        frame(
+            &mut app,
+            pointer_click(
+                text_position(&output, "Cancel"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert!(app.profile_editor.is_none());
+        assert_eq!(app.draft.folder_profiles[0].name, "Edited Scan");
         set_language("de");
     }
 

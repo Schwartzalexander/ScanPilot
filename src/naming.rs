@@ -13,6 +13,9 @@ const FIELDS: &[&str] = &[
     "year",
 ];
 pub fn validate_template(c: &Naming) -> Result<()> {
+    if c.instructions.len() > 16384 {
+        bail!("Naming rules must not exceed 16 KB");
+    }
     let mut remaining = c.template.as_str();
     while let Some(start) = remaining.find('{') {
         let rest = &remaining[start + 1..];
@@ -183,7 +186,11 @@ pub fn generate(metadata: &Metadata, fallback: &str, config: &Naming) -> Result<
             .iter()
             .take(config.alternative_count),
     ) {
-        let mut value = config.template.clone();
+        let mut value = if config.instructions.trim().is_empty() {
+            config.template.clone()
+        } else {
+            without_pdf_extension(desc).to_string()
+        };
         for (field, replacement) in [
             ("date", date.format(date_format).to_string()),
             ("year", date.year().to_string()),
@@ -242,6 +249,35 @@ pub fn available_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn descriptive_rules_use_complete_stem_without_a_second_date_and_still_validate() {
+        let config = Naming {
+            instructions: "Datum - Betreiber - Betrag - Preis pro kWh".into(),
+            max_filename_chars: 160,
+            ..Default::default()
+        };
+        let metadata = Metadata {
+            description: "2026-12-29 - Ladeanbieter - 42,50 EUR - 0,49 EUR pro kWh.pdf".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            generate(&metadata, "2026-12-28", &config).unwrap()[0],
+            metadata.description
+        );
+        let unsafe_metadata = Metadata {
+            description: "CON".into(),
+            ..Default::default()
+        };
+        assert!(generate(&unsafe_metadata, "2026-12-28", &config).is_err());
+        let unsafe_metadata = Metadata {
+            description: "../../Provider: 42,50 EUR".into(),
+            ..Default::default()
+        };
+        let name = generate(&unsafe_metadata, "2026-12-28", &config)
+            .unwrap()
+            .remove(0);
+        assert!(!name.contains(['/', '\\', ':']));
+    }
     #[test]
     fn windows_safety() {
         for name in [

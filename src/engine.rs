@@ -433,9 +433,7 @@ impl Worker {
             }
         }
         self.refresh_index();
-        if !self.config.inbox.process_existing {
-            self.skipped.extend(self.inbox_files());
-        }
+        self.skip_existing_files();
         let (watch_tx, watch_rx) = mpsc::sync_channel(1);
         let mut watcher = match notify::recommended_watcher(
             move |event: notify::Result<notify::Event>| {
@@ -453,7 +451,7 @@ impl Worker {
                 None
             }
         };
-        let mut watched = PathBuf::new();
+        let mut watched = HashMap::<PathBuf, bool>::new();
         self.snapshot()?;
         loop {
             if self.stopped.load(Ordering::Relaxed) {
@@ -470,30 +468,42 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            if !watched.as_os_str().is_empty()
-                && (!watched.is_dir() || self.config.inbox.path != watched)
-            {
-                if let Some(watcher) = watcher.as_mut() {
-                    let _ = watcher.unwatch(&watched);
-                }
-                watched.clear();
-            }
-            if self.config.inbox.path != watched
-                && self.config.inbox.path.is_dir()
-                && let Some(watcher) = watcher.as_mut()
-            {
-                match watcher.watch(
-                    &self.config.inbox.path,
-                    if self.config.inbox.recursive {
-                        notify::RecursiveMode::Recursive
+            let desired: HashMap<_, _> = self
+                .config
+                .profiles()
+                .into_iter()
+                .filter(|p| p.inbox.path.is_dir())
+                .map(|p| (p.inbox.path, p.inbox.recursive))
+                .collect();
+            if let Some(watcher) = watcher.as_mut() {
+                watched.retain(|path, recursive| {
+                    if desired.get(path) == Some(recursive) {
+                        true
                     } else {
-                        notify::RecursiveMode::NonRecursive
-                    },
-                ) {
-                    Ok(()) => watched = self.config.inbox.path.clone(),
-                    Err(error) => self.error(format!(
-                        "Cannot watch inbox; periodic reconciliation remains active: {error}"
-                    )),
+                        let _ = watcher.unwatch(path);
+                        false
+                    }
+                });
+                for (path, recursive) in desired {
+                    if watched.contains_key(&path) {
+                        continue;
+                    }
+                    match watcher.watch(
+                        &path,
+                        if recursive {
+                            notify::RecursiveMode::Recursive
+                        } else {
+                            notify::RecursiveMode::NonRecursive
+                        },
+                    ) {
+                        Ok(()) => {
+                            watched.insert(path, recursive);
+                        }
+                        Err(error) => self.error(format!(
+                            "Cannot watch {} ; periodic reconciliation remains active: {error}",
+                            path.display()
+                        )),
+                    }
                 }
             }
             let changed = watch_rx.try_iter().count() > 0;
@@ -565,13 +575,29 @@ impl Worker {
         Ok(())
     }
     fn inbox_files(&self) -> Vec<PathBuf> {
-        if !self.config.inbox.path.is_dir() {
+        self.config
+            .profiles()
+            .iter()
+            .flat_map(|profile| self.profile_files(profile))
+            .collect()
+    }
+
+    fn skip_existing_files(&mut self) {
+        for profile in self.config.profiles() {
+            if !profile.inbox.process_existing {
+                self.skipped.extend(self.profile_files(&profile));
+            }
+        }
+    }
+
+    fn profile_files(&self, profile: &crate::config::FolderProfile) -> Vec<PathBuf> {
+        if !profile.inbox.path.is_dir() {
             return vec![];
         }
         let app_dir = self.app_dir.canonicalize().ok();
-        walkdir::WalkDir::new(&self.config.inbox.path)
+        walkdir::WalkDir::new(&profile.inbox.path)
             .follow_links(false)
-            .max_depth(if self.config.inbox.recursive {
+            .max_depth(if profile.inbox.recursive {
                 usize::MAX
             } else {
                 1
@@ -579,6 +605,14 @@ impl Worker {
             .into_iter()
             .filter_entry(|entry| {
                 !index::is_reparse(entry.path())
+                    && !profile.excluded_paths.iter().any(|excluded| {
+                        excluded.canonicalize().is_ok_and(|excluded| {
+                            entry
+                                .path()
+                                .canonicalize()
+                                .is_ok_and(|path| path.starts_with(excluded))
+                        })
+                    })
                     && !app_dir.as_ref().is_some_and(|app| {
                         entry
                             .path()
@@ -609,6 +643,9 @@ impl Worker {
         self.observed.retain(|p, _| files.contains(p));
         self.skipped.retain(|p| files.contains(p));
         for path in files {
+            let Some(profile) = self.config.profile_for_path(&path) else {
+                continue;
+            };
             if self.skipped.contains(&path) {
                 continue;
             }
@@ -645,7 +682,7 @@ impl Worker {
                 *entry = (signature.0, signature.1, Instant::now());
                 continue;
             }
-            if entry.2.elapsed().as_secs() < self.config.inbox.settle_seconds {
+            if entry.2.elapsed().as_secs() < profile.inbox.settle_seconds {
                 continue;
             }
             if std::fs::File::open(&path).is_err() {
@@ -687,6 +724,7 @@ impl Worker {
                     self.store.save(&docs[i])?;
                 } else {
                     let mut doc = Document::new(&path, hash);
+                    doc.folder_profile_id = profile.id.clone();
                     doc.id = docs[i].id.clone();
                     doc.original_name = docs[i].original_name.clone();
                     doc.original_hash = docs[i].original_hash.clone();
@@ -706,6 +744,7 @@ impl Worker {
                     .find(|d| d.current_hash == hash && !Path::new(&d.path).exists())
                 {
                     old.path = path.to_string_lossy().into();
+                    old.folder_profile_id = profile.id.clone();
                     if ["missing", "filed"].contains(&old.status.as_str()) {
                         old.status = if old.metadata.is_some() && !old.names.is_empty() {
                             "ready_to_file"
@@ -717,7 +756,8 @@ impl Worker {
                     }
                     self.store.save(old)?;
                 } else {
-                    let doc = Document::new(&path, hash);
+                    let mut doc = Document::new(&path, hash);
+                    doc.folder_profile_id = profile.id.clone();
                     self.store.save(&doc)?;
                     docs.push(doc);
                 }
@@ -806,10 +846,9 @@ impl Worker {
             path.parent()
                 .context("Document requires a parent directory")?,
         )?;
-        let inbox = index::canonical_directory(&self.config.inbox.path)?;
         ensure!(
-            path.canonicalize()?.starts_with(inbox),
-            "This action is restricted to the configured inbox"
+            self.config.profile_for_path(path).is_some(),
+            "This action is restricted to the configured input folders"
         );
         Ok(())
     }
@@ -880,6 +919,12 @@ impl Worker {
         pdf: &dyn PdfBackend,
         llm: &dyn LlmBackend,
     ) -> Result<()> {
+        let config = self.config.document_config(doc);
+        let profile = self.config.document_profile(doc);
+        let perform_ocr = profile.as_ref().is_none_or(|p| p.perform_ocr);
+        if let Some(profile) = &profile {
+            doc.folder_profile_id = profile.id.clone();
+        }
         let path = PathBuf::from(&doc.path);
         filing::validate_pdf(&path)?;
         ensure!(
@@ -894,8 +939,20 @@ impl Worker {
             crate::backup::ensure_snapshot(&self.store, doc)?;
         }
         if doc.pages.is_empty() {
-            self.transition(doc, "OCR", test)?;
-            let pages = pdf.ocr(&path, &self.config)?;
+            self.transition(
+                doc,
+                if perform_ocr {
+                    "OCR"
+                } else {
+                    "extracting_text"
+                },
+                test,
+            )?;
+            let pages = if perform_ocr {
+                pdf.ocr(&path, &config)?
+            } else {
+                pdf.extract_text(&path, &config)?
+            };
             self.check_source(doc)?;
             crate::pdf::validate_pages(&pages)?;
             doc.pages = pages;
@@ -905,11 +962,11 @@ impl Worker {
             }
         }
         self.check_cancel()?;
-        if self.config.ocr.llm_correction && doc.corrected_pages.is_empty() {
+        if config.ocr.llm_correction && doc.corrected_pages.is_empty() {
             self.transition(doc, "correcting", test)?;
             let result = crate::correction::correct_document(
                 &doc.pages,
-                &self.config,
+                &config,
                 pdf,
                 llm,
                 &path,
@@ -930,7 +987,7 @@ impl Worker {
             if !test {
                 self.store.save(doc)?;
             }
-        } else if self.config.ocr.llm_correction {
+        } else if config.ocr.llm_correction {
             crate::correction::validate_coverage(&doc.pages, &doc.corrected_pages)?;
             if doc.correction_state == CorrectionState::Pending {
                 doc.correction_state = CorrectionState::Completed;
@@ -939,7 +996,7 @@ impl Worker {
             doc.correction_state = CorrectionState::Disabled;
         }
         self.check_cancel()?;
-        let pages = if self.config.ocr.llm_correction {
+        let pages = if config.ocr.llm_correction {
             &doc.corrected_pages
         } else {
             &doc.pages
@@ -947,12 +1004,12 @@ impl Worker {
         if doc.metadata.is_none() {
             let pages = pages.clone();
             self.transition(doc, "analyzing", test)?;
-            let mut metadata = llm.analyze(&pages)?;
+            let mut metadata = llm.analyze_named(&pages, &config.naming, &doc.fallback_date)?;
             if metadata.document_date.is_none() {
                 metadata.document_date = naming::explicit_document_date(&pages);
             }
             self.check_source(doc)?;
-            doc.names = naming::generate(&metadata, &doc.fallback_date, &self.config.naming)?;
+            doc.names = naming::generate(&metadata, &doc.fallback_date, &config.naming)?;
             doc.metadata = Some(metadata);
             populate_profile(doc);
             if !test {
@@ -960,27 +1017,25 @@ impl Worker {
             }
         }
         self.check_cancel()?;
-        if self.config.ocr.replace_pdf_text_layer
-            && doc.correction_state == CorrectionState::Fallback
-        {
+        if config.ocr.replace_pdf_text_layer && doc.correction_state == CorrectionState::Fallback {
             doc.text_layer_rewrite_skipped = true;
             add_warning(doc,"PDF text-layer replacement was skipped because AI correction could not be verified. The original PDF content is retained.".into());
         }
-        if self.config.ocr.replace_pdf_text_layer
+        if config.ocr.replace_pdf_text_layer
             && !test
             && doc.original_hash == doc.current_hash
             && !doc.text_layer_rewrite_skipped
         {
             self.check_source(doc)?;
             self.transition(doc, "rewriting", test)?;
-            let corrected = if self.config.ocr.llm_correction {
+            let corrected = if config.ocr.llm_correction {
                 &doc.corrected_pages
             } else {
                 &doc.pages
             };
             let corrected = corrected.clone();
             match crate::backup::rewrite_document(&self.store, doc, |working_copy| {
-                pdf.rewrite(working_copy, &corrected, &self.config)
+                pdf.rewrite(working_copy, &corrected, &config)
             }) {
                 Ok(()) => {}
                 Err(error) => {
@@ -1025,7 +1080,7 @@ impl Worker {
                 let desired = naming::available_path(
                     source.parent().context("No parent folder")?,
                     doc.names.first().context("No valid filename")?,
-                    self.config.naming.max_filename_chars,
+                    config.naming.max_filename_chars,
                     Some(&source),
                 )?;
                 if desired != source {
@@ -1037,14 +1092,25 @@ impl Worker {
         self.transition(doc, "classifying", test)?;
         let metadata = doc.metadata.as_ref().context("No metadata")?;
         let mut classification_error = None;
-        let candidates = if self.config.archive.use_embeddings
+        let directories: Vec<_> = self
+            .directories
+            .iter()
+            .filter(|directory| !index::excluded(&config, &directory.path, Some(&self.app_dir)))
+            .cloned()
+            .collect();
+        let fixed = profile
+            .as_ref()
+            .filter(|p| p.target_mode == crate::config::TargetMode::Fixed);
+        let candidates = if fixed.is_some() {
+            vec![]
+        } else if self.config.archive.use_embeddings
             && self.config.provider == crate::config::LlmProvider::Local
         {
             match crate::embedding::retrieve(
                 &self.config,
                 &self.app_dir,
                 metadata,
-                &self.directories,
+                &directories,
                 self.config.archive.candidate_limit,
             ) {
                 Ok(candidates) => candidates,
@@ -1056,13 +1122,18 @@ impl Worker {
                 }
             }
         } else {
-            index::retrieve(
-                &self.directories,
-                metadata,
-                self.config.archive.candidate_limit,
-            )
+            index::retrieve(&directories, metadata, self.config.archive.candidate_limit)
         };
-        doc.destinations = if candidates.is_empty() {
+        doc.destinations = if let Some(profile) = fixed {
+            let destination = Destination {
+                directory_id: String::new(),
+                path: profile.fixed_target.to_string_lossy().into(),
+                reason: format!("Fixed target: {}", profile.name),
+                new_components: vec![],
+            };
+            index::preview_destination(&config, &destination)?;
+            vec![destination]
+        } else if candidates.is_empty() {
             vec![]
         } else {
             match llm.rank(metadata, &candidates) {
@@ -1077,10 +1148,11 @@ impl Worker {
         };
         // Model-provided identifiers are never filesystem authority.
         doc.destinations.retain(|d| {
-            candidates
-                .iter()
-                .any(|known| known.id == d.directory_id && known.path.to_string_lossy() == d.path)
-                && index::preview_destination(&self.config, d).is_ok()
+            (fixed.is_some()
+                || candidates.iter().any(|known| {
+                    known.id == d.directory_id && known.path.to_string_lossy() == d.path
+                }))
+                && index::preview_destination(&config, d).is_ok()
         });
         self.check_cancel()?;
         self.check_source(doc)?;
@@ -1191,7 +1263,19 @@ impl Worker {
         self.chat_status(id, "Loading saved document text…");
         let mut document = self.find(id)?;
         if !document.has_ocr_text() {
-            self.chat_status(id, "No saved text: running local OCR…");
+            let config = self.config.document_config(&document);
+            let perform_ocr = self
+                .config
+                .document_profile(&document)
+                .is_none_or(|p| p.perform_ocr);
+            self.chat_status(
+                id,
+                if perform_ocr {
+                    "No saved text: running local OCR…"
+                } else {
+                    "Reading embedded PDF text…"
+                },
+            );
             let path = Path::new(&document.path);
             filing::validate_pdf(path)?;
             ensure!(
@@ -1200,7 +1284,11 @@ impl Worker {
                 "PDF exceeds the configured file-size limit"
             );
             self.check_source(&document)?;
-            let pages = pdf.ocr(path, &self.config)?;
+            let pages = if perform_ocr {
+                pdf.ocr(path, &config)?
+            } else {
+                pdf.extract_text(path, &config)?
+            };
             self.check_cancel()?;
             self.check_source(&document)?;
             crate::pdf::validate_pages(&pages)?;
@@ -1311,6 +1399,13 @@ impl Worker {
         let result = (|| -> Result<()> {
             let before = filing::hash_file(path)?;
             let mut document = Document::new(path, before.clone());
+            document.folder_profile_id = self
+                .config
+                .profiles()
+                .first()
+                .context("No folder profile configured")?
+                .id
+                .clone();
             if let Err(error) = self.process_with_backends(&mut document, true, pdf, llm) {
                 document.status = "failed".into();
                 document.error = Some(format!("{error:#}"));
@@ -1332,8 +1427,14 @@ impl Worker {
             Command::Configure(config) => {
                 config.validate()?;
                 if config.general.setup_complete {
-                    if !config.inbox.path.is_dir() {
-                        bail!("Choose an existing inbox directory");
+                    if config.profiles().iter().any(|p| {
+                        !p.inbox.path.is_dir()
+                            || (p.target_mode == crate::config::TargetMode::Fixed
+                                && !p.fixed_target.is_dir())
+                    }) {
+                        bail!(
+                            "Choose existing input and fixed target directories for every profile"
+                        );
                     }
                     if config.analysis_model().trim().is_empty() {
                         bail!("Select an analysis model");
@@ -1353,9 +1454,7 @@ impl Worker {
                 self.stable.clear();
                 self.observed.clear();
                 self.skipped.clear();
-                if !self.config.inbox.process_existing {
-                    self.skipped.extend(self.inbox_files());
-                }
+                self.skip_existing_files();
                 self.refresh_index();
                 self.last_scan = Instant::now() - Duration::from_secs(3600);
                 self.status("Settings saved. Future jobs use the new settings.");
@@ -1472,14 +1571,15 @@ impl Worker {
             }
             Command::Rename { id, name } => {
                 let mut doc = self.find(&id)?;
+                let config = self.config.document_config(&doc);
                 self.ensure_no_pending_operations(&doc.id)?;
                 self.check_source(&doc)?;
                 let source = PathBuf::from(&doc.path);
-                let name = naming::validate_manual(&name, self.config.naming.max_filename_chars)?;
+                let name = naming::validate_manual(&name, config.naming.max_filename_chars)?;
                 let target = naming::available_path(
                     source.parent().context("No source parent")?,
                     &name,
-                    self.config.naming.max_filename_chars,
+                    config.naming.max_filename_chars,
                     Some(&source),
                 )?;
                 if source != target {
@@ -1493,17 +1593,15 @@ impl Worker {
                 approve_new,
             } => {
                 let mut doc = self.find(&id)?;
+                let config = self.config.document_config(&doc);
                 self.ensure_inbox_document(&doc)?;
                 self.ensure_no_pending_operations(&doc.id)?;
                 self.check_source(&doc)?;
                 // Explicit filing does not require successful OCR or analysis.
                 // Keep all filesystem identity, pending-journal and destination checks.
                 // Manual picker returns an existing allowed directory, never unrestricted model paths.
-                let (folder, created) = index::validate_destination_with_created(
-                    &self.config,
-                    &destination,
-                    approve_new,
-                )?;
+                let (folder, created) =
+                    index::validate_destination_with_created(&config, &destination, approve_new)?;
                 for directory in created {
                     self.store.save_operation(&Operation {
                         id: uuid::Uuid::new_v4().to_string(),
@@ -1518,12 +1616,8 @@ impl Worker {
                 }
                 let source = PathBuf::from(&doc.path);
                 let name = source.file_name().context("No filename")?.to_string_lossy();
-                let target = naming::available_path(
-                    &folder,
-                    &name,
-                    self.config.naming.max_filename_chars,
-                    None,
-                )?;
+                let target =
+                    naming::available_path(&folder, &name, config.naming.max_filename_chars, None)?;
                 filing::move_document(&self.store, &mut doc, &target, "move")?;
                 doc.status = "filed".into();
                 self.store.save(&doc)?;
@@ -1694,16 +1788,21 @@ impl Worker {
                 self.status(format!("Archive hash scan: {count} PDFs indexed, {failures} unreadable. Coverage is a point-in-time scan."));
             }
             Command::Import { paths, copy } => {
+                let profile = self
+                    .config
+                    .profiles()
+                    .into_iter()
+                    .next()
+                    .context("No input profile configured")?;
                 for path in paths {
                     let result = (|| -> Result<()> {
                         filing::validate_pdf(&path)?;
                         let canonical = path.canonicalize()?;
-                        if canonical.parent()
-                            == Some(self.config.inbox.path.canonicalize()?.as_path())
-                        {
+                        if self.config.profile_for_path(&canonical).is_some() {
                             return Ok(());
                         }
                         let mut doc = Document::new(&canonical, filing::hash_file(&canonical)?);
+                        doc.folder_profile_id = profile.id.clone();
                         let raw = path
                             .file_stem()
                             .context("No source filename")?
@@ -1711,9 +1810,9 @@ impl Worker {
                         let safe = naming::sanitize(&raw);
                         let name = format!("{safe}.pdf");
                         let target = naming::available_path(
-                            &self.config.inbox.path,
+                            &profile.inbox.path,
                             &name,
-                            self.config.naming.max_filename_chars,
+                            profile.naming.max_filename_chars,
                             None,
                         )?;
                         doc.status = "importing".into();
@@ -1830,6 +1929,7 @@ mod tests {
 
     struct MockPdf {
         calls: AtomicUsize,
+        extractions: AtomicUsize,
         rewrites: AtomicUsize,
         mutate_during_ocr: bool,
         previews: AtomicUsize,
@@ -1840,6 +1940,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 calls: AtomicUsize::new(0),
+                extractions: AtomicUsize::new(0),
                 rewrites: AtomicUsize::new(0),
                 mutate_during_ocr: false,
                 previews: AtomicUsize::new(0),
@@ -1849,6 +1950,10 @@ mod tests {
         }
     }
     impl PdfBackend for MockPdf {
+        fn extract_text(&self, _: &Path, _: &Config) -> Result<Vec<OcrPage>> {
+            self.extractions.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![page()])
+        }
         fn ocr(&self, path: &Path, _: &Config) -> Result<Vec<OcrPage>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.mutate_during_ocr {
@@ -2018,6 +2123,161 @@ mod tests {
             signature.2 = Instant::now() - Duration::from_secs(2);
         }
         worker.reconcile()
+    }
+
+    #[test]
+    fn parallel_profiles_keep_independent_discovery_ocr_naming_and_destinations() -> Result<()> {
+        use crate::config::{FolderProfile, TargetMode};
+        let (temporary, mut worker) = worker()?;
+        worker.config.materialize_profiles();
+        let digital = temporary.path().join("digital");
+        let fixed = temporary.path().join("fixed-outside-archive");
+        let excluded = digital.join("excluded");
+        let nested = digital.join("nested");
+        for path in [&digital, &fixed, &excluded, &nested] {
+            fs::create_dir(path)?;
+        }
+        let mut charging = FolderProfile {
+            name: "Charging".into(),
+            perform_ocr: false,
+            target_mode: TargetMode::Fixed,
+            fixed_target: fixed.clone(),
+            excluded_paths: vec![excluded.clone()],
+            ..FolderProfile::default()
+        };
+        charging.inbox.path = digital.clone();
+        charging.inbox.recursive = true;
+        charging.inbox.settle_seconds = 5;
+        charging.naming.template = "Digital - {description}".into();
+        charging.naming.max_filename_chars = 160;
+        worker.config.folder_profiles.push(charging.clone());
+        worker.config.validate()?;
+        let scan = worker.config.inbox.path.join("scan.pdf");
+        let invoice = nested.join("charging.pdf");
+        fs::write(&scan, pdf_bytes('S'))?;
+        fs::write(&invoice, pdf_bytes('D'))?;
+        fs::write(excluded.join("ignored.pdf"), pdf_bytes('E'))?;
+        discover(&mut worker)?;
+        assert_eq!(
+            worker.store.documents()?.len(),
+            1,
+            "Digital profile must wait its own five seconds"
+        );
+        for signature in worker.stable.values_mut() {
+            signature.2 = Instant::now() - Duration::from_secs(6);
+        }
+        worker.reconcile()?;
+        let documents = worker.store.documents()?;
+        assert_eq!(documents.len(), 2);
+        let mut doc = documents
+            .iter()
+            .find(|doc| doc.folder_profile_id == charging.id)
+            .unwrap()
+            .clone();
+        let hash = doc.current_hash.clone();
+        worker.config.ocr.replace_pdf_text_layer = true;
+        worker.config.archive.use_embeddings = true; // Fixed targets never call retrieval/ranking.
+        let pdf = MockPdf::new();
+        let llm = MockLlm::new();
+        worker.process_with_backends(&mut doc, false, &pdf, &llm)?;
+        assert_eq!(pdf.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(pdf.extractions.load(Ordering::SeqCst), 1);
+        assert_eq!(pdf.previews.load(Ordering::SeqCst), 0);
+        assert_eq!(pdf.rewrites.load(Ordering::SeqCst), 0);
+        assert_eq!(llm.corrections.load(Ordering::SeqCst), 0);
+        assert_eq!(llm.rankings.load(Ordering::SeqCst), 0);
+        assert_eq!(doc.correction_state, CorrectionState::Disabled);
+        assert!(
+            Path::new(&doc.path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("Digital - ")
+        );
+        assert_eq!(doc.current_hash, hash);
+        assert_eq!(doc.status, "ready_to_file");
+        assert_eq!(
+            index::preview_destination(&worker.config, &doc.destinations[0])?,
+            fixed.canonicalize()?
+        );
+        assert_eq!(
+            worker.store.document(&doc.id)?.unwrap().folder_profile_id,
+            charging.id
+        );
+        assert!(
+            fs::read_dir(&fixed)?.next().is_none(),
+            "Fixed destinations still require confirmation"
+        );
+        worker.command(Command::File {
+            id: doc.id.clone(),
+            destination: doc.destinations[0].clone(),
+            approve_new: false,
+        })?;
+        let filed = worker.find(&doc.id)?;
+        assert_eq!(filed.status, "filed");
+        assert_eq!(filing::hash_file(Path::new(&filed.path))?, hash);
+        assert!(!Path::new(&doc.path).exists());
+        worker.command(Command::Undo(
+            worker
+                .store
+                .operations()?
+                .into_iter()
+                .find(|op| op.kind == "move")
+                .unwrap()
+                .id,
+        ))?;
+        assert!(Path::new(&doc.path).is_file());
+
+        worker.config.ocr.replace_pdf_text_layer = false;
+        worker.config.archive.use_embeddings = false;
+        let mut scan_doc = documents
+            .into_iter()
+            .find(|doc| doc.path.ends_with("scan.pdf"))
+            .unwrap();
+        worker.process_with_backends(&mut scan_doc, false, &pdf, &llm)?;
+        assert_eq!(pdf.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(llm.corrections.load(Ordering::SeqCst), 1);
+        assert_eq!(llm.rankings.load(Ordering::SeqCst), 1);
+        assert!(!scan_doc.names[0].starts_with("Digital"));
+        assert_eq!(scan_doc.folder_profile_id, "legacy-scan");
+        Ok(())
+    }
+
+    #[test]
+    fn process_existing_and_recursive_switches_are_profile_scoped() -> Result<()> {
+        let (temporary, mut worker) = worker()?;
+        worker.config.materialize_profiles();
+        let mut second = crate::config::FolderProfile::default();
+        second.inbox.path = temporary.path().join("second");
+        second.inbox.process_existing = false;
+        second.inbox.settle_seconds = 1;
+        fs::create_dir(&second.inbox.path)?;
+        let existing = second.inbox.path.join("existing.pdf");
+        let new = second.inbox.path.join("new.pdf");
+        let nested = second.inbox.path.join("nested");
+        fs::create_dir(&nested)?;
+        fs::write(&existing, pdf_bytes('E'))?;
+        fs::write(nested.join("ignored.pdf"), pdf_bytes('I'))?;
+        worker.config.folder_profiles.push(second);
+        fs::write(worker.config.inbox.path.join("scan.pdf"), pdf_bytes('S'))?;
+        worker.skip_existing_files();
+        fs::write(&new, pdf_bytes('N'))?;
+        discover(&mut worker)?;
+        let documents = worker.store.documents()?;
+        assert_eq!(documents.len(), 2);
+        assert!(
+            documents.iter().all(
+                |doc| !doc.path.ends_with("existing.pdf") && !doc.path.ends_with("ignored.pdf")
+            )
+        );
+        assert!(worker.skipped.contains(&existing.canonicalize()?));
+        assert!(
+            worker
+                .config
+                .profile_for_path(&nested.join("ignored.pdf"))
+                .is_none()
+        );
+        Ok(())
     }
 
     #[test]

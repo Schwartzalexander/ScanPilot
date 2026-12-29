@@ -2,12 +2,26 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Normalize existing ancestors too, so Windows extended prefixes also match
+/// not-yet-created children when checking overlaps and exclusions.
+fn normalized_path(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(existing) = ancestor.canonicalize()
+            && let Ok(suffix) = path.strip_prefix(ancestor)
+        {
+            return existing.join(suffix);
+        }
+    }
+    path.to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub schema_version: u32,
     pub general: General,
     pub inbox: Inbox,
+    pub folder_profiles: Vec<FolderProfile>,
     pub archive: Archive,
     pub ollama: OllamaConfig,
     pub provider: LlmProvider,
@@ -106,6 +120,58 @@ pub struct Inbox {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct FolderProfile {
+    pub id: String,
+    pub name: String,
+    pub inbox: Inbox,
+    pub excluded_paths: Vec<PathBuf>,
+    pub perform_ocr: bool,
+    pub target_mode: TargetMode,
+    pub fixed_target: PathBuf,
+    pub naming: Naming,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetMode {
+    #[default]
+    Automatic,
+    Fixed,
+}
+
+impl Default for FolderProfile {
+    fn default() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "Scan".into(),
+            inbox: Inbox::default(),
+            excluded_paths: vec![],
+            perform_ocr: true,
+            target_mode: TargetMode::Automatic,
+            fixed_target: PathBuf::new(),
+            naming: Naming::default(),
+        }
+    }
+}
+
+impl FolderProfile {
+    pub fn contains(&self, path: &Path) -> bool {
+        let (Ok(path), Ok(root)) = (path.canonicalize(), self.inbox.path.canonicalize()) else {
+            return false;
+        };
+        (if self.inbox.recursive {
+            path.starts_with(&root)
+        } else {
+            path.parent() == Some(root.as_path())
+        }) && !self.excluded_paths.iter().any(|excluded| {
+            excluded
+                .canonicalize()
+                .is_ok_and(|excluded| path.starts_with(excluded))
+        })
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Archive {
     pub roots: Vec<PathBuf>,
     pub excluded_paths: Vec<PathBuf>,
@@ -150,6 +216,8 @@ pub struct Ocr {
 #[serde(default)]
 pub struct Naming {
     pub template: String,
+    /// When nonempty, the model produces the entire filename stem from these rules.
+    pub instructions: String,
     pub date_format: String,
     pub max_filename_chars: usize,
     pub alternative_count: usize,
@@ -250,6 +318,7 @@ impl Default for Naming {
     fn default() -> Self {
         Self {
             template: "{date} {description}".into(),
+            instructions: String::new(),
             date_format: "yyyy-MM-dd".into(),
             max_filename_chars: 79,
             alternative_count: 3,
@@ -282,6 +351,7 @@ impl Default for Config {
             schema_version: 1,
             general: General::default(),
             inbox: Inbox::default(),
+            folder_profiles: vec![],
             archive: Archive::default(),
             ollama: OllamaConfig::default(),
             provider: LlmProvider::default(),
@@ -294,6 +364,64 @@ impl Default for Config {
     }
 }
 impl Config {
+    /// Legacy configuration remains readable without changing existing user files.
+    pub fn profiles(&self) -> Vec<FolderProfile> {
+        if self.folder_profiles.is_empty() {
+            vec![FolderProfile {
+                id: "legacy-scan".into(),
+                inbox: self.inbox.clone(),
+                naming: self.naming.clone(),
+                excluded_paths: self.archive.excluded_paths.clone(),
+                ..FolderProfile::default()
+            }]
+        } else {
+            self.folder_profiles.clone()
+        }
+    }
+
+    pub fn materialize_profiles(&mut self) {
+        if self.folder_profiles.is_empty() {
+            self.folder_profiles = self.profiles();
+            // Legacy exclusions become Scan-profile exclusions, not restrictions
+            // silently imposed on every newly added input profile.
+            self.archive.excluded_paths.clear();
+        }
+    }
+
+    pub fn profile_for_path(&self, path: &Path) -> Option<FolderProfile> {
+        self.profiles()
+            .into_iter()
+            .find(|profile| profile.contains(path))
+    }
+
+    pub fn document_profile(&self, doc: &crate::model::Document) -> Option<FolderProfile> {
+        self.profile_for_path(Path::new(&doc.path)).or_else(|| {
+            self.profiles()
+                .into_iter()
+                .find(|profile| profile.id == doc.folder_profile_id)
+        })
+    }
+
+    pub fn document_config(&self, doc: &crate::model::Document) -> Self {
+        let mut config = self.clone();
+        if let Some(profile) = self.document_profile(doc) {
+            config.naming = profile.naming;
+            config.archive.excluded_paths.extend(profile.excluded_paths);
+            if !profile.perform_ocr {
+                config.ocr.llm_correction = false;
+                config.ocr.replace_pdf_text_layer = false;
+            }
+        }
+        config
+    }
+
+    pub fn primary_inbox(&self) -> PathBuf {
+        self.profiles()
+            .first()
+            .map(|p| p.inbox.path.clone())
+            .unwrap_or_default()
+    }
+
     pub fn analysis_model(&self) -> &str {
         match self.provider {
             LlmProvider::Local => &self.ollama.analysis_model,
@@ -423,11 +551,68 @@ impl Config {
             bail!("At most three alternative names are supported");
         }
         crate::naming::validate_template(&self.naming)?;
+        let profiles = self.profiles();
+        let mut ids = std::collections::HashSet::new();
+        for (i, profile) in profiles.iter().enumerate() {
+            if profile.id.trim().is_empty()
+                || !ids.insert(&profile.id)
+                || profile.name.trim().is_empty()
+            {
+                bail!("Folder profiles require a name and a unique ID");
+            }
+            if (!profile.inbox.path.as_os_str().is_empty() && !profile.inbox.path.is_absolute())
+                || profile.inbox.settle_seconds == 0
+                || profile.excluded_paths.iter().any(|p| !p.is_absolute())
+            {
+                bail!(
+                    "Profile {}: use absolute paths and a positive settle time",
+                    profile.name
+                );
+            }
+            if !(24..=240).contains(&profile.naming.max_filename_chars)
+                || profile.naming.alternative_count > 3
+                || profile.naming.instructions.len() > 16384
+            {
+                bail!("Profile {}: invalid naming limits", profile.name);
+            }
+            crate::naming::validate_template(&profile.naming)?;
+            let normalized = normalized_path;
+            let input = normalized(&profile.inbox.path);
+            if !profile.inbox.path.as_os_str().is_empty() {
+                for other in &profiles[..i] {
+                    let other = normalized(&other.inbox.path);
+                    if input.starts_with(&other) || other.starts_with(&input) {
+                        bail!("Folder profile inputs must not overlap");
+                    }
+                }
+                for root in &self.archive.roots {
+                    let root = normalized(root);
+                    if input.starts_with(&root) || root.starts_with(&input) {
+                        bail!("Folder profile inputs and archive roots must not overlap");
+                    }
+                }
+            }
+            if profile.target_mode == TargetMode::Fixed {
+                if !profile.fixed_target.is_absolute() {
+                    bail!("Profile {}: select an absolute fixed target", profile.name);
+                }
+                let target = normalized(&profile.fixed_target);
+                for other in &profiles {
+                    let root = normalized(&other.inbox.path);
+                    if !other.inbox.path.as_os_str().is_empty()
+                        && (target.starts_with(&root) || root.starts_with(&target))
+                    {
+                        bail!("Fixed targets and input folders must not overlap");
+                    }
+                }
+            }
+        }
         for root in &self.archive.roots {
             if !root.is_absolute() {
                 bail!("Archive roots must be absolute paths");
             }
-            if !self.inbox.path.as_os_str().is_empty()
+            if self.folder_profiles.is_empty()
+                && !self.inbox.path.as_os_str().is_empty()
                 && (root.starts_with(&self.inbox.path) || self.inbox.path.starts_with(root))
             {
                 bail!("Inbox and archive roots must not overlap");
@@ -460,6 +645,80 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_scan_settings_migrate_losslessly_and_profiles_roundtrip() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let input = temporary.path().join("scan");
+        let digital = temporary.path().join("digital");
+        let target = temporary.path().join("charging-invoices");
+        for path in [&input, &digital, &target] {
+            std::fs::create_dir(path)?;
+        }
+        let mut config = Config::default();
+        config.inbox.path = input.clone();
+        config.inbox.process_existing = false;
+        config.inbox.recursive = true;
+        config.inbox.settle_seconds = 17;
+        config.naming.template = "{date} - {sender} - {description}".into();
+        config.archive.excluded_paths = vec![input.join("excluded")];
+        config.materialize_profiles();
+        let scan = &config.folder_profiles[0];
+        assert_eq!(scan.inbox.path, input);
+        assert!(!scan.inbox.process_existing);
+        assert!(scan.inbox.recursive && scan.perform_ocr);
+        assert_eq!(scan.inbox.settle_seconds, 17);
+        assert_eq!(scan.naming.template, config.naming.template);
+        assert_eq!(scan.excluded_paths, vec![input.join("excluded")]);
+        assert!(config.archive.excluded_paths.is_empty());
+        let mut profile = FolderProfile {
+            name: "Charging".into(),
+            perform_ocr: false,
+            target_mode: TargetMode::Fixed,
+            fixed_target: target,
+            ..FolderProfile::default()
+        };
+        profile.inbox.path = digital.clone();
+        profile.naming.instructions = "Datum - Anbieter - Gesamtbetrag - Preis pro kWh".into();
+        config.folder_profiles.push(profile);
+        config.validate()?;
+        config.save(temporary.path())?;
+        let restored = Config::load(temporary.path())?;
+        assert_eq!(restored.folder_profiles.len(), 2);
+        assert_eq!(restored.folder_profiles[1].inbox.path, digital);
+        let mut doc = crate::model::Document::new(&digital.join("missing.pdf"), "hash".into());
+        doc.folder_profile_id = restored.folder_profiles[1].id.clone();
+        let effective = restored.document_config(&doc);
+        assert!(!effective.ocr.llm_correction && !effective.ocr.replace_pdf_text_layer);
+        assert!(effective.naming.instructions.contains("kWh"));
+        Ok(())
+    }
+
+    #[test]
+    fn profiles_reject_ambiguous_inputs_feedback_loops_and_invalid_limits() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let input = temporary.path().join("input");
+        std::fs::create_dir(&input)?;
+        let mut config = Config::default();
+        config.inbox.path = input.clone();
+        config.materialize_profiles();
+        let mut second = config.folder_profiles[0].clone();
+        second.id = "second".into();
+        second.inbox.path = input.join("nested");
+        config.folder_profiles.push(second);
+        assert!(config.validate().is_err());
+        config.folder_profiles[1].inbox.path = temporary.path().join("other");
+        config.validate()?;
+        config.folder_profiles[1].target_mode = TargetMode::Fixed;
+        config.folder_profiles[1].fixed_target = input.join("output");
+        assert!(config.validate().is_err());
+        config.folder_profiles[1].fixed_target = temporary.path().join("target");
+        config.folder_profiles[1].naming.instructions = "x".repeat(16385);
+        assert!(config.validate().is_err());
+        config.folder_profiles[1].naming.instructions.clear();
+        config.folder_profiles[1].inbox.settle_seconds = 0;
+        assert!(config.validate().is_err());
+        Ok(())
+    }
     #[test]
     fn provider_defaults_local_and_independent_task_choices_roundtrip() {
         let mut config: Config =

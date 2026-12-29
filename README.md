@@ -75,7 +75,9 @@ version and project links. The two-bar pause switch is amber while monitoring is
 paused; click it again to resume.
 
 - Existing and newly arriving PDFs are processed after writes settle.
-- OCR runs on every page, including PDFs with an existing text layer.
+- Profiles with OCR enabled run fresh OCR on every page, including PDFs with an existing text layer.
+  Profiles with OCR disabled read embedded PDF text only; they never run Tesseract,
+  correction or text-layer replacement. PDFs without text require enabling OCR explicitly.
 - Optional LLM correction can change digits and amounts; compare with the visible scan.
   When enabled and supported by the correction model, rendered page images are also
    supplied to the selected provider as evidence. Text-only models are never described as visually
@@ -97,6 +99,29 @@ paused; click it again to resume.
   opens a detail dialog; other document actions are in the row's context menu.
 - History records renames/moves and supports hash-checked undo across restarts.
 - Drop PDFs onto the window and explicitly choose move or copy into the inbox.
+  Imports and the Open inbox command use the first folder profile.
+
+## Input folder profiles
+
+**Settings → Directories** shows a table of independently monitored input folders.
+Click any row to open its native detail/edit window. Configure OCR, automatic
+archive-subfolder suggestions or an existing fixed destination, filename settings,
+excluded subtrees, existing-file processing, recursive watching and settle time
+for each profile. Input folders must not overlap each other or archive/fixed targets.
+The existing Scan inbox becomes the first profile without changing document files.
+Apply profile edits to the draft, then save the main settings window to activate them.
+
+**Add EV charging invoices…** prepares an OCR-free profile with a fixed target and
+descriptive naming rules for date, provider, total amount and price per kWh.
+Choose your own input and destination folders. A fixed target may be outside the
+shared archive roots; it still requires explicit confirmation before moving.
+
+Each profile supports a placeholder template or optional natural-language naming
+rules. Nonempty rules take precedence and describe the **complete** filename, e.g.
+`Datum yyyy-MM-dd - Anbieter - Gesamtbetrag mit Währung - Preis pro kWh`.
+The selected LLM interprets the rules from document text; missing required values
+are marked `unbekannt`, not invented. Local filename sanitation, length limits,
+collision protection and Undo remain in force. Check model-generated amounts.
 
 ## Saved summaries, document questions and copyable values
 
@@ -200,10 +225,11 @@ Important keys:
 | `codex` | `timeout_seconds`, `context_tokens`, `retries`, `question_web_search` (default `true`, questions only); `analysis`, `correction`, `summary`, `question` each have `model` and `reasoning` |
 | `general` | `setup_complete`, `autostart`, `start_minimized`, `close_to_tray`, `minimize_to_tray`, `theme` |
 | `inbox` | absolute `path`, `process_existing`, `recursive`, `settle_seconds` |
+| `folder_profiles` | array of profiles: `id`, `name`, `inbox`, `excluded_paths`, `perform_ocr`, `target_mode` (`automatic` / `fixed`), `fixed_target`, `naming`; empty retains legacy `inbox` settings |
 | `archive` | `roots`, `excluded_paths`, `candidate_limit`, `refresh_seconds`, `allow_new_directory_suggestions`, `hash_scan_enabled` |
 | `ollama` | `base_url`, `analysis_model`, optional `correction_model`, `timeout_seconds`, `context_tokens`, `temperature`, `retries`, `executable`, `model_directory` |
 | `ocr` | `dpi`, `languages`, `llm_correction`, `use_vision_when_available`, `replace_pdf_text_layer`, `max_pages`, `max_pdf_mb`, `process_timeout_seconds`, `page_batch_size` |
-| `naming` | `template`, `date_format`, `max_filename_chars`, `alternative_count` |
+| `naming` | `template`, `instructions`, `date_format`, `max_filename_chars`, `alternative_count`; defaults for new profiles, existing profiles have their own naming settings |
 | `notifications` | `enabled`, `on_rename`, `on_error`, `on_duplicate` |
 | `advanced` | `reconcile_seconds`, `max_retries`, `log_level`, `log_retention_days` |
 
@@ -227,6 +253,8 @@ prompts before enabling live processing.
 
 Runs OCR/correction/metadata/naming with the portable configuration and writes
 `test-result.json` beside the executable, including archive directory suggestions.
+Uses the input folder's matching profile, otherwise the first profile, including
+digital text extraction and fixed targets when configured.
 Does not start the inbox watcher, rename,
 move, delete, rewrite or file the supplied PDF. Input bytes are verified unchanged.
 `--app-dir <absolute directory>` selects an isolated configuration/state directory

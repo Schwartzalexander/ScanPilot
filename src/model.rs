@@ -74,6 +74,8 @@ pub enum CorrectionState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Document {
     pub id: String,
+    #[serde(default)]
+    pub folder_profile_id: String,
     pub original_name: String,
     pub path: String,
     pub original_hash: String,
@@ -117,6 +119,7 @@ impl Document {
     pub fn new(path: &std::path::Path, hash: String) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
+            folder_profile_id: String::new(),
             original_name: path
                 .file_name()
                 .unwrap_or_default()

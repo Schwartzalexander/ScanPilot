@@ -86,12 +86,18 @@ fn exclusion_path(path: &Path) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn excluded(config: &Config, path: &Path, app_dir: Option<&Path>) -> bool {
+pub fn excluded(config: &Config, path: &Path, app_dir: Option<&Path>) -> bool {
     config
         .archive
         .excluded_paths
         .iter()
-        .chain(std::iter::once(&config.inbox.path))
+        .chain(config.folder_profiles.iter().map(|p| &p.inbox.path))
+        .chain(
+            config
+                .folder_profiles
+                .is_empty()
+                .then_some(&config.inbox.path),
+        )
         .map(PathBuf::as_path)
         .chain(app_dir)
         .filter(|excluded| !excluded.as_os_str().is_empty())
@@ -303,7 +309,14 @@ pub fn preview_destination(config: &Config, destination: &Destination) -> Result
         .collect::<Result<Vec<_>>>()?;
     let executable = std::env::current_exe()?;
     let app_dir = executable.parent();
-    if !roots.iter().any(|root| parent.starts_with(root)) || excluded(config, &parent, app_dir) {
+    let fixed = destination.new_components.is_empty()
+        && config.profiles().iter().any(|profile| {
+            profile.target_mode == crate::config::TargetMode::Fixed
+                && canonical_directory(&profile.fixed_target).is_ok_and(|target| target == parent)
+        });
+    if (!fixed && !roots.iter().any(|root| parent.starts_with(root)))
+        || excluded(config, &parent, app_dir)
+    {
         bail!("Destination is outside the permitted archive");
     }
     if !destination.new_components.is_empty() && !config.archive.allow_new_directory_suggestions {
@@ -374,6 +387,43 @@ pub fn validate_destination_with_created(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fixed_targets_allow_only_exact_configured_directory_outside_archive() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let input = temporary.path().join("input");
+        let target = temporary.path().join("target");
+        let child = target.join("child");
+        let arbitrary = temporary.path().join("arbitrary");
+        for path in [&input, &target, &child, &arbitrary] {
+            fs::create_dir_all(path)?;
+        }
+        let mut config = Config::default();
+        config.inbox.path = input;
+        config.materialize_profiles();
+        config.folder_profiles[0].target_mode = crate::config::TargetMode::Fixed;
+        config.folder_profiles[0].fixed_target = target.clone();
+        let mut destination = Destination {
+            directory_id: String::new(),
+            path: target.to_string_lossy().into(),
+            reason: "Fixed".into(),
+            new_components: vec![],
+        };
+        assert_eq!(
+            preview_destination(&config, &destination)?,
+            target.canonicalize()?
+        );
+        destination.new_components = vec!["child".into()];
+        assert!(preview_destination(&config, &destination).is_err());
+        destination.new_components.clear();
+        destination.path = child.to_string_lossy().into();
+        assert!(preview_destination(&config, &destination).is_err());
+        destination.path = arbitrary.to_string_lossy().into();
+        assert!(preview_destination(&config, &destination).is_err());
+        destination.path = target.to_string_lossy().into();
+        config.archive.excluded_paths.push(target);
+        assert!(preview_destination(&config, &destination).is_err());
+        Ok(())
+    }
 
     #[test]
     fn retrieval_unicode_and_bounded_alternatives() {

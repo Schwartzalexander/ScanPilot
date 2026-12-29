@@ -5,6 +5,90 @@ pub fn set_language(language: &str) {
 }
 pub fn tr(text: &str) -> &str {
     let pair = match text {
+        "Input folder profiles" => ("Eingangsordner-Profile", "Input folder profiles"),
+        "Click a row to edit its profile in a separate window." => (
+            "Zeile anklicken, um das Profil in einem eigenen Fenster zu bearbeiten.",
+            "Click a row to edit its profile in a separate window.",
+        ),
+        "Add profile…" => ("Profil hinzufügen…", "Add profile…"),
+        "Add EV charging invoices…" => (
+            "E-Auto-Laderechnungen hinzufügen…",
+            "Add EV charging invoices…",
+        ),
+        "EV charging invoices" => ("E-Auto-Laderechnungen", "EV charging invoices"),
+        "Profile" => ("Profil", "Profile"),
+        "Input folder" => ("Eingangsordner", "Input folder"),
+        "Destination" => ("Zielordner", "Destination"),
+        "Template" => ("Vorlage", "Template"),
+        "Descriptive rules" => ("Beschreibende Regeln", "Descriptive rules"),
+        "Yes" => ("Ja", "Yes"),
+        "No" => ("Nein", "No"),
+        "Process existing files" => ("Vorhandene Dateien verarbeiten", "Process existing files"),
+        "Watch subdirectories" => ("Unterordner überwachen", "Watch subdirectories"),
+        "Optional rules describing the complete filename for the model. Empty uses the filename template." => {
+            (
+                "Optionale Beschreibung des vollständigen Dateinamens für das Modell. Leer: Dateinamenvorlage verwenden.",
+                "Optional rules describing the complete filename for the model. Empty uses the filename template.",
+            )
+        }
+        "Determine archive subfolder" => (
+            "Archiv-Unterordner ermitteln",
+            "Determine archive subfolder",
+        ),
+        "Fixed target folder" => ("Fester Zielordner", "Fixed target folder"),
+        "Folder profile" => ("Ordnerprofil", "Folder profile"),
+        "Profile name" => ("Profilname", "Profile name"),
+        "Perform OCR" => ("OCR durchführen", "Perform OCR"),
+        "Reads embedded PDF text only. No OCR, AI correction or text-layer replacement." => (
+            "Liest nur den eingebetteten PDF-Text. Keine OCR, KI-Korrektur oder Textschicht-Ersetzung.",
+            "Reads embedded PDF text only. No OCR, AI correction or text-layer replacement.",
+        ),
+        "Moving still requires confirmation. No automatic filing." => (
+            "Verschieben erfordert weiterhin eine Bestätigung. Keine automatische Ablage.",
+            "Moving still requires confirmation. No automatic filing.",
+        ),
+        "Naming rules (optional)" => (
+            "Beschreibendes Dateinamensschema (optional)",
+            "Naming rules (optional)",
+        ),
+        "Describe the complete filename, including separators, date format, amounts and units. Blank uses the template below." => {
+            (
+                "Vollständigen Dateinamen mit Trennzeichen, Datumsformat, Beträgen und Einheiten beschreiben. Leer: Vorlage unten verwenden.",
+                "Describe the complete filename, including separators, date format, amounts and units. Blank uses the template below.",
+            )
+        }
+        "Maximum filename length" => ("Maximale Dateinamenlänge", "Maximum filename length"),
+        "Alternative names" => ("Alternative Namen", "Alternative names"),
+        "File settle time (seconds)" => (
+            "Wartezeit nach Dateiänderung (Sekunden)",
+            "File settle time (seconds)",
+        ),
+        "Excluded subtrees are not monitored or suggested as destinations for this profile." => (
+            "Ausgeschlossene Teilbäume werden für dieses Profil weder überwacht noch als Ziel vorgeschlagen.",
+            "Excluded subtrees are not monitored or suggested as destinations for this profile.",
+        ),
+        "Apply to settings draft" => (
+            "In Einstellungsentwurf übernehmen",
+            "Apply to settings draft",
+        ),
+        "Changes become active only after saving the main settings window." => (
+            "Änderungen werden erst nach dem Speichern im Haupt-Einstellungsfenster aktiv.",
+            "Changes become active only after saving the main settings window.",
+        ),
+        "Remove this profile (files and history are retained)" => (
+            "Dieses Profil entfernen (Dateien und Verlauf bleiben erhalten)",
+            "Remove this profile (files and history are retained)",
+        ),
+        "Remove profile" => ("Profil entfernen", "Remove profile"),
+        "Archive roots are shared. Input exclusions and naming are configured per profile." => (
+            "Archivstammordner gelten gemeinsam. Ausschlüsse und Dateinamen werden pro Profil festgelegt.",
+            "Archive roots are shared. Input exclusions and naming are configured per profile.",
+        ),
+        "Defaults for new folder profiles. Edit existing profiles in Directories." => (
+            "Standardwerte für neue Ordnerprofile. Bestehende Profile unter Ordner bearbeiten.",
+            "Defaults for new folder profiles. Edit existing profiles in Directories.",
+        ),
+        "extracting_text" => ("PDF-Text auslesen", "Extracting PDF text"),
         "LLM provider" => ("KI-Anbieter", "LLM provider"),
         "Link your OpenAI account before saving ChatGPT settings." => (
             "Bitte vor dem Speichern der ChatGPT-Einstellungen deinen OpenAI-Account verknüpfen.",
@@ -1138,6 +1222,10 @@ pub fn status_text(text: &str) -> String {
 
 pub fn setting_description(key: &str) -> (&str, &str) {
     match key {
+        "instructions" => (
+            "Naming rules (optional)",
+            "Optional rules describing the complete filename for the model. Empty uses the filename template.",
+        ),
         "autostart" => (
             "Mit Windows starten",
             "ScanPilot bei der Windows-Anmeldung automatisch starten.",

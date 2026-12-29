@@ -1,5 +1,32 @@
 # ScanPilot implementation ledger
 
+## 0.13.0 independent input folder profiles
+
+- Independent native filesystem watches and reconciliation cover all configured inputs.
+  Per-profile exclusions, startup-file policy, recursion and stability times are enforced.
+- Legacy Scan inbox/naming/exclusions materialize as the first profile in the settings
+  draft without altering source files. Documents persist their folder profile ID.
+- Digital PDFs use a bounded, read-only embedded-text worker operation without
+  rendering or Tesseract. Missing embedded text is an explicit error, never an OCR fallback.
+  Digital jobs disable correction and text-layer rewriting, including question text retrieval.
+- Fixed destinations bypass directory retrieval/ranking; exact configured directories
+  outside archive roots are allowed without authorizing arbitrary descendants.
+  Moving remains explicitly confirmed, collision-safe, journaled and undoable.
+- Natural-language naming rules reach extraction and aggregation for the selected
+  provider. Full filename stems remain subject to local sanitation and length checks.
+  Existing templates and independent summary generation remain intact.
+- Directories settings provide a row-click profile table, an immediate native editor
+  viewport, draft-only Apply/Cancel/removal and an OCR-free charging-invoice preset.
+  Shared naming settings are defaults for newly created profiles.
+- Verified: 208 Rust tests passed, eight opt-in tests skipped in the normal run;
+  the new opt-in bundled-PDF extraction test passed separately. All 12 Python worker
+  tests passed against the bundled runtime. Formatting, strict all-target Clippy and
+  the optimized release build passed.
+- UI controls, row clicks, presets and draft Apply/Cancel are covered by headless
+  egui tests, not claimed as manually verified native-window behavior. No live LLM
+  generation or user-document tests were performed. The user's portable installation,
+  configuration, database and running application were not replaced or stopped.
+
 ## 0.10.1 release confirmation
 
 - The user confirmed that the ChatGPT/Codex integration works.

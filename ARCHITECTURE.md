@@ -7,15 +7,24 @@ The deployment script preserves existing user configuration, prompts and state.
 ## Data flow
 
 1. A native filesystem watcher provides hints. Periodic reconciliation recovers
-   missed events. A size/mtime stability window prevents importing active scans.
+    missed events. A size/mtime stability window prevents importing active scans.
+   Each input folder profile has an independent native watch mode, stability time,
+   startup-file policy and excluded subtrees. Overlapping inputs and output/input
+   feedback loops are rejected. Documents retain their source profile ID.
 2. SQLite assigns stable document IDs and persists OCR and model stages.
 3. A single worker renders and OCRs the PDF, optionally corrects every OCR line,
-   obtains typed metadata, and formats the filename in Rust.
+    obtains typed metadata, and formats the filename in Rust.
+   OCR-free profiles instead read only embedded PDF text, without rendering,
+   Tesseract, correction or PDF rewriting. Descriptive naming rules instruct the
+   selected model to supply the complete filename stem; Rust still sanitizes,
+   bounds and validates it. Existing placeholder templates remain deterministic.
 4. The document is automatically renamed in its inbox. Classification uses only a
    bounded shortlist of archive **directory paths**, never archived PDF contents or
    filenames.
 5. The GUI displays independent filename and directory choices. A user command is
-   required before filing. New folder creation requires a separate approval.
+    required before filing. New folder creation requires a separate approval.
+   Fixed destinations bypass model classification and allow only an exact,
+   existing configured directory outside archive roots, not arbitrary descendants.
 
 Preview rendering has its own worker, independent of the analysis queue. CPU and
 Ollama work are serialized; subprocesses and HTTP calls have time limits. Exit

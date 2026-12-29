@@ -18,6 +18,9 @@ use std::{
 
 pub trait PdfBackend: Send + Sync {
     fn ocr(&self, path: &Path, config: &Config) -> Result<Vec<OcrPage>>;
+    fn extract_text(&self, _path: &Path, _config: &Config) -> Result<Vec<OcrPage>> {
+        bail!("This PDF backend does not support digital text extraction")
+    }
     /// Page numbers are one-based; zoom is relative to 72 DPI.
     fn preview(&self, path: &Path, page: usize, zoom: f32, output: &Path) -> Result<()>;
     fn rewrite(&self, path: &Path, pages: &[OcrPage], config: &Config) -> Result<()>;
@@ -387,6 +390,26 @@ impl PdfBackend for PortablePdf {
         Ok(pages)
     }
 
+    fn extract_text(&self, path: &Path, config: &Config) -> Result<Vec<OcrPage>> {
+        let value = self.invoke(
+            self.request("extract_text", path, config)?,
+            config.ocr.process_timeout_seconds,
+        )?;
+        let pages: Vec<OcrPage> = serde_json::from_value(value["pages"].clone())?;
+        validate_pages(&pages)?;
+        ensure!(
+            pages.len() <= config.ocr.max_pages,
+            "PDF exceeded page limit"
+        );
+        ensure!(
+            pages
+                .iter()
+                .any(|page| page.lines.iter().any(|line| !line.text.trim().is_empty())),
+            "PDF contains no embedded text. Enable OCR in this folder profile for scanned PDFs."
+        );
+        Ok(pages)
+    }
+
     fn preview(&self, path: &Path, page: usize, zoom: f32, output: &Path) -> Result<()> {
         ensure!(page > 0, "Preview page numbers start at 1");
         ensure!(
@@ -636,6 +659,30 @@ scan.save(sys.argv[1])
                 .unwrap()
                 .success()
         );
+    }
+
+    #[test]
+    #[ignore = "Requires the bundled portable Python/PyMuPDF runtime"]
+    fn bundled_digital_text_extraction_is_readonly_and_preserves_numbers() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let backend = PortablePdf::new(root);
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("charging.pdf");
+        let (python, _, _) = backend.runtime().unwrap();
+        assert!(Command::new(python).args(["-I", "-c",
+            "import pymupdf,sys; d=pymupdf.open(); p=d.new_page(); p.insert_text((30,50),'Charging operator: Example Energy'); p.insert_text((30,70),'Total 42.50 EUR - 0.49 EUR/kWh'); d.new_page(); d.save(sys.argv[1])"])
+            .arg(&source).status().unwrap().success());
+        let before = fs::read(&source).unwrap();
+        let pages = backend.extract_text(&source, &Config::default()).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(pages[1].lines.is_empty());
+        assert!(
+            pages[0]
+                .lines
+                .iter()
+                .any(|line| line.text.contains("42.50 EUR - 0.49 EUR/kWh"))
+        );
+        assert_eq!(fs::read(&source).unwrap(), before);
     }
 
     #[test]

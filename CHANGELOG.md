@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.0 — Independent input folder profiles
+
+- Monitor multiple independent PDF input folders with per-profile exclusions, existing-file handling, recursive watching and file-settle times.
+- Add per-profile OCR selection; digital PDFs use embedded text extraction without Tesseract, AI correction, rendering or text-layer rewriting.
+- Configure automatic archive-subfolder suggestions or a fixed destination, including destinations outside shared archive roots. Moving retains explicit confirmation, journaling, collision protection and Undo.
+- Support per-profile filename templates and natural-language naming rules evaluated by the selected LLM, with local Windows filename validation.
+- Replace the Directories settings with a profile table and a separate native detail/edit window; include a preset for EV charging invoices.
+- Preserve legacy scan settings, user files and saved document knowledge; retain profile identity with each document.
+
 ## 0.12.0 — Contextual explanations and optional web research
 
 - Let document questions use clearly distinguished general knowledge and derive explanations, conditional options and practical next steps beyond the document.

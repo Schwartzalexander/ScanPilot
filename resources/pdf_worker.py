@@ -135,6 +135,34 @@ def ocr(document, request, deadline):
     return {"pages": pages}
 
 
+def extract_text(document, deadline):
+    """Read embedded text only: no rendering, OCR, correction, or PDF writes."""
+    pages = []
+    text_size = 0
+    for index, page in enumerate(document):
+        require(time.monotonic() < deadline, "PDF text extraction timed out.")
+        lines = []
+        for block in page.get_text("dict", flags=0, sort=True)["blocks"]:
+            for line in block.get("lines", []):
+                text = "".join(span["text"] for span in line["spans"]).strip()
+                if not text:
+                    continue
+                text_size += len(text.encode("utf-8"))
+                require(text_size <= MAX_TEXT, "Document text exceeds 32 MB. Split the document.")
+                box = line["bbox"]
+                lines.append({"id": "p{}-l{}".format(index + 1, len(lines) + 1),
+                              "text": text,
+                              "bbox": [max(0, min(page.rect.width, box[0])),
+                                       max(0, min(page.rect.height, box[1])),
+                                       max(0, min(page.rect.width, box[2])),
+                                       max(0, min(page.rect.height, box[3]))]})
+        pages.append({"number": index + 1, "width": page.rect.width, "height": page.rect.height,
+                      "original_text": "", "lines": lines})
+    require(any(page["lines"] for page in pages),
+            "PDF contains no embedded text. Enable OCR in this folder profile for scanned PDFs.")
+    return {"pages": pages}
+
+
 def require_scan_only(document):
     """Deliberately narrow support: scan images plus invisible OCR, no interactive features."""
     require(not document.is_repaired, "Text replacement is unsafe for a repaired/corrupt PDF. Export a clean scanned PDF first.")
@@ -231,6 +259,8 @@ def main():
         operation = request["operation"]
         if operation == "ocr":
             result = ocr(document, request, deadline)
+        elif operation == "extract_text":
+            result = extract_text(document, deadline)
         elif operation == "preview":
             require(1 <= request["page"] <= len(document), "Preview page is outside the document.")
             result = {"png_hex": render(document[request["page"] - 1], request["zoom"]).tobytes("png").hex()}

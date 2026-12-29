@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+import time
 
 import pymupdf
 
@@ -80,6 +82,43 @@ class WorkerTests(unittest.TestCase):
             self.assertGreater(len(document[0].get_pixmap().samples), 0)
         finally:
             document.close()
+
+    def test_digital_extraction_preserves_bytes_and_needs_no_tesseract(self):
+        digital = self.root / "charging.pdf"
+        with pymupdf.open() as document:
+            page = document.new_page()
+            page.insert_text((30, 50), "Invoice date: 2026-12-29")
+            page.insert_text((30, 70), "Charging operator: Example Energy")
+            page.insert_text((30, 90), "Total 42.50 EUR - 0.49 EUR/kWh")
+            document.new_page()  # Empty pages retain sequential identity.
+            document.save(digital)
+        original = digest(digital)
+        self.request["path"] = str(digital)
+        result = self.invoke("extract_text", tesseract=str(self.root / "nonexistent.exe"))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(result["pages"]), 2)
+        text = "\n".join(line["text"] for line in result["pages"][0]["lines"])
+        self.assertIn("42.50 EUR", text)
+        self.assertIn("0.49 EUR/kWh", text)
+        self.assertEqual(result["pages"][1]["number"], 2)
+        self.assertEqual(result["pages"][1]["lines"], [])
+        self.assertEqual(digest(digital), original)
+        with pymupdf.open(digital) as document:
+            with mock.patch.object(WORKER, "render", side_effect=AssertionError("Must not render")), \
+                 mock.patch.object(WORKER.subprocess, "Popen", side_effect=AssertionError("Must not OCR")):
+                self.assertEqual(WORKER.extract_text(document, time.monotonic() + 10)["pages"], result["pages"])
+
+    def test_digital_extraction_empty_text_is_explicit_error_not_ocr_fallback(self):
+        empty = self.root / "no-text.pdf"
+        with pymupdf.open() as document:
+            document.new_page()
+            document.save(empty)
+        self.request["path"] = str(empty)
+        original = digest(empty)
+        result = self.invoke("extract_text", tesseract=str(self.root / "nonexistent.exe"))
+        self.assertFalse(result["ok"])
+        self.assertIn("Enable OCR", result["error"])
+        self.assertEqual(digest(empty), original)
 
     def test_preview_png_and_fresh_ocr(self):
         preview = self.invoke("preview", page=1, zoom=1.0)

@@ -87,8 +87,23 @@ fn run_session(args: Vec<String>, app_dir: PathBuf, config: Config) -> Result<()
         };
         let path = PathBuf::from(args.get(i + 1).context("--test-pdf requires a path")?);
         let before = filing::hash_file(&path)?;
+        let mut document = scanpilot::model::Document::new(&path, before.clone());
+        document.folder_profile_id = config
+            .profiles()
+            .first()
+            .context("No folder profile")?
+            .id
+            .clone();
+        let profile = config
+            .document_profile(&document)
+            .context("No matching folder profile")?;
+        let config = config.document_config(&document);
         let pdf = PortablePdf::new(&app_dir);
-        let pages = pdf.ocr(&path, &config)?;
+        let pages = if profile.perform_ocr {
+            pdf.ocr(&path, &config)?
+        } else {
+            pdf.extract_text(&path, &config)?
+        };
         let llm = Ollama::selected(&config, &app_dir)?;
         let correction = scanpilot::correction::correct_document(
             &pages,
@@ -106,7 +121,12 @@ fn run_session(args: Vec<String>, app_dir: PathBuf, config: Config) -> Result<()
             },
         )?;
         let corrected = correction.pages;
-        let mut metadata = scanpilot::llm::LlmBackend::analyze(&llm, &corrected)?;
+        let mut metadata = scanpilot::llm::LlmBackend::analyze_named(
+            &llm,
+            &corrected,
+            &config.naming,
+            &document.fallback_date,
+        )?;
         if metadata.document_date.is_none() {
             metadata.document_date = scanpilot::naming::explicit_document_date(&corrected);
         }
@@ -116,7 +136,16 @@ fn run_session(args: Vec<String>, app_dir: PathBuf, config: Config) -> Result<()
             &config.naming,
         )?;
         let directories = scanpilot::index::build(&config, &app_dir)?;
-        let candidates = if config.archive.use_embeddings
+        let fixed = profile.target_mode == scanpilot::config::TargetMode::Fixed;
+        let directories: Vec<_> = directories
+            .into_iter()
+            .filter(|directory| {
+                !scanpilot::index::excluded(&config, &directory.path, Some(&app_dir))
+            })
+            .collect();
+        let candidates = if fixed {
+            vec![]
+        } else if config.archive.use_embeddings
             && config.provider == scanpilot::config::LlmProvider::Local
         {
             scanpilot::embedding::retrieve(
@@ -129,7 +158,16 @@ fn run_session(args: Vec<String>, app_dir: PathBuf, config: Config) -> Result<()
         } else {
             scanpilot::index::retrieve(&directories, &metadata, config.archive.candidate_limit)
         };
-        let destinations = if candidates.is_empty() {
+        let destinations = if fixed {
+            let destination = scanpilot::model::Destination {
+                directory_id: String::new(),
+                path: profile.fixed_target.to_string_lossy().into(),
+                reason: format!("Fixed target: {}", profile.name),
+                new_components: vec![],
+            };
+            scanpilot::index::preview_destination(&config, &destination)?;
+            vec![destination]
+        } else if candidates.is_empty() {
             vec![]
         } else {
             scanpilot::index::refine_destinations(

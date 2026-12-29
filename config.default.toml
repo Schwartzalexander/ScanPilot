@@ -1,5 +1,8 @@
 schema_version = 1
 provider = "local"
+# Empty preserves the legacy [inbox] as the Scan profile.
+# The Directories tab creates and edits independent [[folder_profiles]].
+folder_profiles = []
 
 [general]
 autostart = false
@@ -54,6 +57,7 @@ page_batch_size = 4
 
 [naming]
 template = "{date} {description}"
+instructions = ""
 date_format = "yyyy-MM-dd"
 max_filename_chars = 79
 alternative_count = 3
