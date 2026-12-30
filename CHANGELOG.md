@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.4 — Finish document-question research turns
+
+- Continue ChatGPT question turns that complete with research/reasoning but no answer text, instead of immediately failing with “ChatGPT returned no text”.
+- Replay the original context and completed research in one bounded, tool-free follow-up; preserve sources and only disclose web research when a search actually completed.
+- Keep rejecting failed searches, refusals, incomplete responses and unexpected tools; add local HTTP regression tests without accessing real accounts or documents.
+
 ## 0.15.3 — Responsive inbox deletion
 
 - Let confirmed deletions interrupt background OCR/AI work safely instead of waiting for a long-running job; retain completed stages without consuming a retry.

@@ -515,6 +515,41 @@ fn send_response(
     body: &Value,
     cancelled: &AtomicBool,
 ) -> Result<QuestionResponse> {
+    let (mut answer, output) = send_response_turn(http, endpoint, tokens, body, cancelled)?;
+    if answer.text.trim().is_empty() && body["tool_choice"] == "auto" {
+        // A completed research turn can contain only reasoning/search items.
+        // With store=false we must replay these items, not use previous_response_id.
+        // One tool-free continuation guarantees a bounded number of requests.
+        let mut continuation = body.clone();
+        let input = continuation["input"]
+            .as_array_mut()
+            .context("Missing ChatGPT question input")?;
+        input.extend(output);
+        input.push(json!({"role":"user","content":[{"type":"input_text","text":
+            "Now answer the original latest_question using the supplied document context and any completed research above. Do not perform further searches. Return the required JSON with a nonempty answer; distinguish evidence, general knowledge and researched facts."}]}));
+        continuation["tools"] = json!([]);
+        continuation["tool_choice"] = json!("none");
+        continuation.as_object_mut().unwrap().remove("include");
+        let (mut completed, _) =
+            send_response_turn(http, endpoint, tokens, &continuation, cancelled)?;
+        completed.searched |= answer.searched;
+        for (title, url) in &completed.sources {
+            collect_source(&json!({"title":title,"url":url}), &mut answer.sources);
+        }
+        completed.sources = answer.sources;
+        answer = completed;
+    }
+    ensure!(!answer.text.trim().is_empty(), "ChatGPT returned no text");
+    Ok(answer)
+}
+
+fn send_response_turn(
+    http: &reqwest::Client,
+    endpoint: &str,
+    tokens: &Tokens,
+    body: &Value,
+    cancelled: &AtomicBool,
+) -> Result<(QuestionResponse, Vec<Value>)> {
     ensure!(
         !cancelled.load(Ordering::Acquire),
         "Model request cancelled"
@@ -633,7 +668,10 @@ fn request_body(
 fn enable_question_research(body: &mut Value) {
     body["tools"] = json!([{"type":"web_search","external_web_access":true}]);
     body["tool_choice"] = json!("auto");
-    body["include"] = json!(["web_search_call.action.sources"]);
+    body["include"] = json!([
+        "web_search_call.action.sources",
+        "reasoning.encrypted_content"
+    ]);
 }
 
 #[cfg(test)]
@@ -663,7 +701,7 @@ fn read_events(
         );
         let line = std::str::from_utf8(&bytes).context("Invalid ChatGPT stream encoding")?;
         if let Some(result) = stream_event(&mut event, line, research)? {
-            return Ok(result);
+            return Ok(result.0);
         }
     }
 }
@@ -672,7 +710,7 @@ fn stream_event(
     event: &mut String,
     line: &str,
     research: bool,
-) -> Result<Option<QuestionResponse>> {
+) -> Result<Option<(QuestionResponse, Vec<Value>)>> {
     let line = line.trim_end_matches(['\r', '\n']);
     if let Some(data) = line.strip_prefix("data:") {
         if !event.is_empty() {
@@ -689,7 +727,10 @@ fn stream_event(
         event.clear();
         match value["type"].as_str() {
             Some("response.completed") => {
-                return completed_text(&value["response"], research).map(Some);
+                let response = &value["response"];
+                let answer = parse_completed_text(response, research, !research)?;
+                let output = response["output"].as_array().unwrap().clone();
+                return Ok(Some((answer, output)));
             }
             Some("response.failed" | "response.incomplete" | "error") => {
                 bail!("ChatGPT response failed or was incomplete; no partial output was accepted")
@@ -699,7 +740,16 @@ fn stream_event(
     }
     Ok(None)
 }
+#[cfg(test)]
 fn completed_text(response: &Value, research: bool) -> Result<QuestionResponse> {
+    parse_completed_text(response, research, true)
+}
+
+fn parse_completed_text(
+    response: &Value,
+    research: bool,
+    require_text: bool,
+) -> Result<QuestionResponse> {
     ensure!(
         response["status"] == "completed",
         "ChatGPT response is incomplete"
@@ -753,7 +803,10 @@ fn completed_text(response: &Value, research: bool) -> Result<QuestionResponse> 
             _ => bail!("ChatGPT returned an unexpected tool/action; response rejected"),
         }
     }
-    ensure!(!text.trim().is_empty(), "ChatGPT returned no text");
+    ensure!(
+        !require_text || !text.trim().is_empty(),
+        "ChatGPT returned no text"
+    );
     Ok(QuestionResponse {
         text,
         searched,
@@ -819,6 +872,160 @@ fn collect_source(value: &Value, sources: &mut Vec<(String, String)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn question_fixture(outputs: Vec<Value>) -> (Result<QuestionResponse>, Vec<Value>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for response in outputs {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "Missing fixture request");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    headers.extend_from_slice(&byte);
+                    assert!(headers.len() < 16384);
+                }
+                let length: usize = String::from_utf8_lossy(&headers)
+                    .lines()
+                    .find_map(|line| {
+                        line.to_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|value| value.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                let mut bytes = vec![0; length];
+                stream.read_exact(&mut bytes).unwrap();
+                let bytes = zstd::stream::decode_all(bytes.as_slice()).unwrap();
+                requests.push(serde_json::from_slice::<Value>(&bytes).unwrap());
+                let event = json!({"type":"response.completed","response":response});
+                let body = format!("data: {event}\n\n");
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+            requests
+        });
+        let tokens = Tokens {
+            access_token: "synthetic-access".into(),
+            refresh_token: "synthetic-refresh".into(),
+            id_token: String::new(),
+            expires_in: 3600,
+            expires_at: 0,
+            account_id: "synthetic-account".into(),
+        };
+        let mut body = request_body(
+            &ModelSelection {
+                model: "fixture".into(),
+                reasoning: "high".into(),
+            },
+            "trusted instructions",
+            "{\"latest_question\":\"Kann man auch bei LIDL laden?\",\"pages\":[]}",
+            None,
+            &json!({"type":"object","properties":{"answer":{"type":"string"}}}),
+        );
+        enable_question_research(&mut body);
+        let result = send_response(
+            &model_client(5).unwrap(),
+            &endpoint,
+            &tokens,
+            &body,
+            &AtomicBool::new(false),
+        );
+        (result, server.join().unwrap())
+    }
+
+    #[test]
+    fn research_only_turn_is_continued_with_context_and_sources_without_more_tools() {
+        let output = json!([
+            {"type":"reasoning","id":"r1","summary":[],"encrypted_content":"synthetic"},
+            {"type":"web_search_call","id":"s1","status":"completed","action":{
+                "type":"search","query":"public EV charging","sources":[
+                    {"url":"https://example.org/charging","title":"Charging"}]}}
+        ]);
+        let (answer, requests) = question_fixture(vec![
+            json!({"status":"completed","output":output}),
+            json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[
+                {"type":"output_text","text":"{\"answer\":\"Synthetic charging explanation\"}"}]}]}),
+        ]);
+        let answer = answer.unwrap();
+        assert!(answer.text.contains("Synthetic charging explanation"));
+        assert!(answer.searched);
+        assert_eq!(
+            answer.sources,
+            vec![("Charging".into(), "https://example.org/charging".into())]
+        );
+        assert_eq!(requests.len(), 2);
+        let next = &requests[1];
+        assert_eq!(next["input"][0], requests[0]["input"][0]);
+        assert_eq!(next["input"][1], output[0]);
+        assert_eq!(next["input"][2], output[1]);
+        for key in ["model", "instructions", "reasoning", "text", "store"] {
+            assert_eq!(next[key], requests[0][key]);
+        }
+        assert_eq!(next["tools"], json!([]));
+        assert_eq!(next["tool_choice"], "none");
+        assert!(next.get("previous_response_id").is_none());
+        assert!(next.get("include").is_none());
+    }
+
+    #[test]
+    fn empty_research_turn_gets_at_most_one_continuation_and_never_accepts_partial_or_tools() {
+        for output in [json!([]), json!([{"type":"reasoning","summary":[]}])] {
+            for final_response in [
+                json!({"status":"completed","output":[]}),
+                json!({"status":"incomplete","output":[{"type":"message","role":"assistant","content":[
+                    {"type":"output_text","text":"PRIVATE partial"}]}]}),
+                json!({"status":"completed","output":[{"type":"function_call","arguments":"PRIVATE"}]}),
+                json!({"status":"completed","output":[{"type":"web_search_call","status":"completed"}]}),
+            ] {
+                let (answer, requests) = question_fixture(vec![
+                    json!({"status":"completed","output":output}),
+                    final_response,
+                ]);
+                let error = answer.unwrap_err().to_string();
+                assert!(!error.contains("PRIVATE"));
+                assert_eq!(requests.len(), 2);
+            }
+        }
+        for item in [
+            json!({"type":"web_search_call","status":"failed"}),
+            json!({"type":"function_call","arguments":"PRIVATE"}),
+            json!({"type":"message","role":"assistant","content":[{"type":"refusal"}]}),
+        ] {
+            let (answer, requests) =
+                question_fixture(vec![json!({"status":"completed","output":[item]})]);
+            assert!(answer.is_err());
+            assert_eq!(requests.len(), 1);
+        }
+    }
+
+    #[test]
+    fn empty_research_turn_can_answer_without_claiming_a_search() {
+        let (answer, requests) = question_fixture(vec![
+            json!({"status":"completed","output":[{"type":"reasoning","summary":[]}]}),
+            json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[
+                {"type":"output_text","text":"{\"answer\":\"General knowledge only\"}"}]}]}),
+        ]);
+        let answer = answer.unwrap();
+        assert!(!answer.searched);
+        assert!(answer.sources.is_empty());
+        assert_eq!(requests.len(), 2);
+    }
 
     #[test]
     fn completed_stream_returns_without_waiting_for_the_connection_to_close() -> Result<()> {
@@ -1081,7 +1288,13 @@ mod tests {
             json!([{"type":"web_search","external_web_access":true}])
         );
         assert_eq!(sent["tool_choice"], "auto");
-        assert_eq!(sent["include"], json!(["web_search_call.action.sources"]));
+        assert_eq!(
+            sent["include"],
+            json!([
+                "web_search_call.action.sources",
+                "reasoning.encrypted_content"
+            ])
+        );
         assert_eq!(sent["text"]["format"]["strict"], true);
     }
 
