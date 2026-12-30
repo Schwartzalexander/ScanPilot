@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.16.0 — Compact document-question header
+
+- Show only the new/current filename in document-question windows, including their window titles.
+- Add a web-research checkbox synchronized with settings and other question windows; persist changes immediately without overwriting unrelated settings.
+- Move research explanations into an inline info-button tooltip and document-context/history notices into a dialog opened beside the filename.
+
 ## 0.15.4 — Finish document-question research turns
 
 - Continue ChatGPT question turns that complete with research/reasoning but no answer text, instead of immediately failing with “ChatGPT returned no text”.

@@ -146,6 +146,7 @@ impl MetadataWindow {
 struct ChatWindow {
     open: bool,
     title: String,
+    info_open: bool,
     messages: Vec<ChatMessage>,
     input: String,
     submitted: Option<String>,
@@ -188,6 +189,67 @@ impl ChatWindow {
 }
 
 type ChatWindows = Arc<Mutex<HashMap<String, Arc<Mutex<ChatWindow>>>>>;
+
+const CHAT_RESEARCH_INFO: &str = "Ergänzende Erklärungen und Handlungsmöglichkeiten sind möglich. ChatGPT kann bei aktivierter Webrecherche öffentliche Quellen hinzuziehen; Ollama nutzt nur Allgemeinwissen ohne Aktualitätsprüfung.";
+const CHAT_CONTEXT_INFO: &str = "Antworten verwenden gespeicherte OCR und Zusammenfassung, auch ohne PDF. Bei langen Dokumenten können relevante Auszüge statt des gesamten Texts verwendet werden.";
+const CHAT_HISTORY_INFO: &str = "Der Verlauf wird gespeichert; Antworten können Fehler enthalten.";
+
+fn chat_header(
+    ui: &mut egui::Ui,
+    state: &mut ChatWindow,
+    research: &AtomicBool,
+    sender: &mpsc::Sender<Command>,
+    stopping: bool,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.heading(&state.title);
+        if ui
+            .small_button("ℹ")
+            .on_hover_text(tr("Information"))
+            .clicked()
+        {
+            state.info_open = true;
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        let mut enabled = research.load(Ordering::Acquire);
+        if ui
+            .add_enabled(
+                !stopping,
+                egui::Checkbox::new(
+                    &mut enabled,
+                    tr("Web research for questions when appropriate"),
+                ),
+            )
+            .changed()
+        {
+            match sender.send(Command::SetQuestionWebSearch(enabled)) {
+                Ok(()) => {
+                    research.store(enabled, Ordering::Release);
+                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                    ui.ctx().request_repaint();
+                }
+                Err(_) => state.error = Some("Hintergrundprozess ist nicht mehr verfügbar.".into()),
+            }
+        }
+        ui.small_button("ℹ").on_hover_text(tr(CHAT_RESEARCH_INFO));
+    });
+    if state.info_open {
+        let modal = egui::Modal::new(egui::Id::new("chat-information")).show(ui.ctx(), |ui| {
+            ui.set_max_width(520.0);
+            ui.heading(tr("Information"));
+            ui.label(tr(CHAT_CONTEXT_INFO));
+            ui.add_space(8.0);
+            ui.label(tr(CHAT_HISTORY_INFO));
+            if ui.button(tr("Close")).clicked() {
+                state.info_open = false;
+            }
+        });
+        if modal.should_close() {
+            state.info_open = false;
+        }
+    }
+}
 
 /// Child viewports keep repainting while the root is occluded/minimized.
 /// Apply their engine events independently of App::update so a completed answer
@@ -559,6 +621,7 @@ struct App {
     summary_windows: HashMap<String, Arc<Mutex<SummaryWindow>>>,
     metadata_windows: HashMap<String, Arc<Mutex<MetadataWindow>>>,
     chat_windows: ChatWindows,
+    question_web_search: Arc<AtomicBool>,
     windows_stopping: Arc<AtomicBool>,
     startup_windows: StartupWindows,
     ocr_dialog: Option<Document>,
@@ -617,6 +680,7 @@ impl App {
         Self {
             raw_config: toml::to_string_pretty(&config).unwrap_or_default(),
             draft: config.clone(),
+            question_web_search: Arc::new(AtomicBool::new(config.codex.question_web_search)),
             config,
             app_dir,
             engine,
@@ -727,6 +791,23 @@ impl App {
     }
 
     fn drain(&mut self, ctx: &egui::Context) {
+        let research = self.question_web_search.load(Ordering::Acquire);
+        if research != self.config.codex.question_web_search {
+            self.config.codex.question_web_search = research;
+            self.draft.codex.question_web_search = research;
+            for id in self
+                .chat_windows
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+            {
+                ctx.request_repaint_of(document_window_id("chat", id));
+            }
+            if let Ok(mut raw) = toml::from_str::<Config>(&self.raw_config) {
+                raw.codex.question_web_search = research;
+                self.raw_config = toml::to_string_pretty(&raw).unwrap_or_default();
+            }
+        }
         if let Some(result) = self
             .codex_settings
             .pending
@@ -1146,10 +1227,26 @@ impl App {
         ] {
             codex_model_selector(ui, label, selection, &fallback, &self.codex_settings.models);
         }
-        ui.checkbox(
+        if ui.checkbox(
             &mut self.draft.codex.question_web_search,
             tr("Web research for questions when appropriate"),
-        ).on_hover_text(tr("ChatGPT may search public topics via OpenAI. Search terms are sent to the search service. Other document tasks do not use web search."));
+        ).on_hover_text(tr("ChatGPT may search public topics via OpenAI. Search terms are sent to the search service. Other document tasks do not use web search.")).changed() {
+            let enabled = self.draft.codex.question_web_search;
+            if self.engine.sender.send(Command::SetQuestionWebSearch(enabled)).is_ok() {
+                self.question_web_search.store(enabled, Ordering::Release);
+                self.config.codex.question_web_search = enabled;
+                if let Ok(mut raw) = toml::from_str::<Config>(&self.raw_config) {
+                    raw.codex.question_web_search = enabled;
+                    self.raw_config = toml::to_string_pretty(&raw).unwrap_or_default();
+                }
+                ui.ctx().request_repaint();
+                for id in self.chat_windows.lock().unwrap_or_else(|e| e.into_inner()).keys() {
+                    ui.ctx().request_repaint_of(document_window_id("chat", id));
+                }
+            } else {
+                self.errors.push("Hintergrundprozess ist nicht mehr verfügbar.".into());
+            }
+        }
         ui.small(tr("Codex does not provide embeddings. Directory retrieval uses local lexical matching; saved Ollama embedding settings are retained."));
         ui.horizontal(|ui| {
             ui.label(tr("Request timeout (seconds)"));
@@ -1451,7 +1548,17 @@ impl App {
         let mut state = window.lock().unwrap_or_else(|error| error.into_inner());
         if !state.open {
             state.open = true;
-            state.title = document_window_title(doc);
+            state.title = self
+                .choices
+                .get(&doc.id)
+                .map(|choice| choice.name.clone())
+                .unwrap_or_else(|| {
+                    Path::new(&doc.path)
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                });
             state.loading = true;
             state.error = None;
             if self
@@ -1732,7 +1839,20 @@ impl App {
             .clone();
         for (id, shared) in &chat_windows {
             let language = language.clone();
-            let state = shared.lock().unwrap_or_else(|error| error.into_inner());
+            let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(doc) = self.documents.iter().find(|doc| &doc.id == id) {
+                state.title = self
+                    .choices
+                    .get(id)
+                    .map(|choice| choice.name.clone())
+                    .unwrap_or_else(|| {
+                        Path::new(&doc.path)
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+            }
             if !state.open {
                 continue;
             }
@@ -1742,9 +1862,12 @@ impl App {
             let id = id.clone();
             let sender = self.engine.sender.clone();
             let stopping = self.windows_stopping.clone();
+            let research = self.question_web_search.clone();
             ctx.show_viewport_deferred(
                 document_window_id("chat", &id),
-                egui::ViewportBuilder::default().with_title(title).with_inner_size([760.0, 680.0]),
+                egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([760.0, 680.0]),
                 move |ctx, _| {
                     set_language(&language);
                     let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
@@ -1780,43 +1903,60 @@ impl App {
                     egui::TopBottomPanel::bottom("chat-input").show(ctx, |ui| {
                         if let Some(error) = &state.error {
                             ui.colored_label(egui::Color32::LIGHT_RED, tr("Operation failed"));
-                            ui.collapsing(tr("Technical details (original)"), |ui| { readonly_text(ui, error); });
+                            ui.collapsing(tr("Technical details (original)"), |ui| {
+                                readonly_text(ui, error);
+                            });
                         }
-                        ui.add(egui::TextEdit::multiline(&mut state.input)
-                            .hint_text(tr("Frage, Erklärung oder Handlungsmöglichkeiten…")).desired_rows(3).desired_width(f32::INFINITY));
+                        ui.add(
+                            egui::TextEdit::multiline(&mut state.input)
+                                .hint_text(tr("Frage, Erklärung oder Handlungsmöglichkeiten…"))
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY),
+                        );
                         ui.small(tr("Strg+Enter sendet die Frage"));
                         let can_send = !stopping && !state.busy && !state.input.trim().is_empty();
                         let shortcut = ui.input_mut(|input| {
                             let modifiers = input.modifiers;
                             modifiers.ctrl && input.consume_key(modifiers, egui::Key::Enter)
                         });
-                        let clicked = ui.add_enabled(can_send, egui::Button::new(tr("Senden"))).clicked();
+                        let clicked = ui
+                            .add_enabled(can_send, egui::Button::new(tr("Senden")))
+                            .clicked();
                         if can_send && (clicked || shortcut) {
                             send_chat_question(&mut state, &sender, &id, stopping);
                             ctx.request_repaint_of(egui::ViewportId::ROOT);
                         }
-                        if stopping { ui.label(tr("Anwendung wird beendet – keine weiteren Fragen möglich.")); }
+                        if stopping {
+                            ui.label(tr(
+                                "Anwendung wird beendet – keine weiteren Fragen möglich.",
+                            ));
+                        }
                     });
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        ui.heading(&state.title);
-                        ui.small(tr("Antworten verwenden gespeicherte OCR und Zusammenfassung, auch ohne PDF. Bei langen Dokumenten können relevante Auszüge statt des gesamten Texts verwendet werden."));
-                        ui.small(tr("Ergänzende Erklärungen und Handlungsmöglichkeiten sind möglich. ChatGPT kann bei aktivierter Webrecherche öffentliche Quellen hinzuziehen; Ollama nutzt nur Allgemeinwissen ohne Aktualitätsprüfung."));
-                        ui.small(tr("Der Verlauf wird gespeichert; Antworten können Fehler enthalten."));
+                        chat_header(ui, &mut state, &research, &sender, stopping);
                         ui.separator();
-                        egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                            for message in &state.messages {
-                                ui.push_id(&message.id, |ui| {
-                                    ui.strong(tr(if message.role == "user" { "Sie" } else { "Assistent" }));
-                                    if message.role == "assistant" {
-                                        chat_answer_text(ui, &message.content);
-                                    } else {
-                                        readonly_text(ui, &message.content);
-                                    }
-                                    if ui.small_button(tr("Kopieren")).clicked() { ctx.copy_text(message.content.clone()); }
-                                    ui.separator();
-                                });
-                            }
-                        });
+                        egui::ScrollArea::vertical()
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for message in &state.messages {
+                                    ui.push_id(&message.id, |ui| {
+                                        ui.strong(tr(if message.role == "user" {
+                                            "Sie"
+                                        } else {
+                                            "Assistent"
+                                        }));
+                                        if message.role == "assistant" {
+                                            chat_answer_text(ui, &message.content);
+                                        } else {
+                                            readonly_text(ui, &message.content);
+                                        }
+                                        if ui.small_button(tr("Kopieren")).clicked() {
+                                            ctx.copy_text(message.content.clone());
+                                        }
+                                        ui.separator();
+                                    });
+                                }
+                            });
                     });
                 },
             );
@@ -3228,6 +3368,8 @@ impl App {
             });
         if let Some(config) = config_to_save {
             self.send(Command::Configure(config.clone()));
+            self.question_web_search
+                .store(config.codex.question_web_search, Ordering::Release);
             self.config = config;
             if let Some(tray) = &self._tray {
                 tray.set_language(&self.config.general.language, self.paused);
@@ -4790,6 +4932,7 @@ mod tests {
             app_dir,
             raw_config: String::new(),
             draft: config.clone(),
+            question_web_search: Arc::new(AtomicBool::new(config.codex.question_web_search)),
             config,
             engine: EngineHandle { sender, receiver },
             _tray: None,
@@ -7058,6 +7201,8 @@ mod tests {
     fn codex_question_web_research_setting_can_be_disabled_in_the_ui() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = test_app(dir.path().to_owned());
+        let (sender, commands) = mpsc::channel();
+        app.engine.sender = sender;
         app.codex_settings.checked = true;
         app.draft.provider = LlmProvider::Codex;
         let ctx = egui::Context::default();
@@ -7085,6 +7230,171 @@ mod tests {
             pointer_click(position, egui::PointerButton::Primary),
         );
         assert!(!app.draft.codex.question_web_search);
+        assert!(!app.config.codex.question_web_search);
+        assert!(!app.question_web_search.load(Ordering::Acquire));
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::SetQuestionWebSearch(false)
+        ));
+    }
+
+    #[test]
+    fn chat_header_hides_notices_and_opens_information_dialog() {
+        set_language("de");
+        let ctx = egui::Context::default();
+        let mut state = ChatWindow {
+            title: "Neuer Dateiname.pdf".into(),
+            ..Default::default()
+        };
+        let research = AtomicBool::new(true);
+        let (sender, _) = mpsc::channel();
+        let frame = |state: &mut ChatWindow, events| {
+            ctx.run(raw_frame(900.0, 700.0, events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    chat_header(ui, state, &research, &sender, false);
+                });
+            })
+        };
+        frame(&mut state, vec![]);
+        let output = frame(&mut state, vec![]);
+        let texts = rendered_text(output.clone());
+        assert!(texts.iter().any(|text| text == "Neuer Dateiname.pdf"));
+        for notice in [CHAT_CONTEXT_INFO, CHAT_RESEARCH_INFO, CHAT_HISTORY_INFO] {
+            assert!(!texts.iter().any(|text| text.contains(tr(notice))));
+        }
+        frame(
+            &mut state,
+            pointer_click(text_position(&output, "ℹ"), egui::PointerButton::Primary),
+        );
+        assert!(state.info_open);
+        let output = frame(&mut state, vec![]);
+        let texts = rendered_text(output.clone());
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains(tr(CHAT_CONTEXT_INFO)))
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains(tr(CHAT_HISTORY_INFO)))
+        );
+        frame(
+            &mut state,
+            pointer_click(
+                text_position(&output, tr("Close")),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert!(!state.info_open);
+    }
+
+    #[test]
+    fn chat_research_info_button_shows_explanation_only_on_hover() {
+        set_language("de");
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let research = AtomicBool::new(true);
+        let (sender, _commands) = mpsc::channel();
+        let mut state = ChatWindow {
+            title: "Dokument.pdf".into(),
+            ..Default::default()
+        };
+        let mut frame = |events| {
+            ctx.run(raw_frame(900.0, 700.0, events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    chat_header(ui, &mut state, &research, &sender, false);
+                });
+            })
+        };
+        frame(vec![]);
+        let output = frame(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == "ℹ" => {
+                    Some(text.pos + egui::vec2(3.0, 3.0))
+                }
+                _ => None,
+            })
+            .last()
+            .unwrap();
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        let texts = rendered_text(frame(vec![]));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains(tr(CHAT_RESEARCH_INFO)))
+        );
+        assert!(!state.info_open);
+    }
+
+    #[test]
+    fn chat_research_checkbox_updates_settings_without_overwriting_other_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        app.draft.codex.timeout_seconds = 123;
+        let ctx = egui::Context::default();
+        let (sender, commands) = mpsc::channel();
+        let mut state = ChatWindow::default();
+        let frame = |state: &mut ChatWindow, events| {
+            ctx.run(raw_frame(900.0, 700.0, events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    chat_header(ui, state, &app.question_web_search, &sender, false);
+                });
+            })
+        };
+        frame(&mut state, vec![]);
+        let output = frame(&mut state, vec![]);
+        frame(
+            &mut state,
+            pointer_click(
+                text_position(&output, tr("Web research for questions when appropriate")),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::SetQuestionWebSearch(false)
+        ));
+        app.drain(&ctx);
+        assert!(!app.config.codex.question_web_search);
+        assert!(!app.draft.codex.question_web_search);
+        assert_eq!(app.draft.codex.timeout_seconds, 123);
+    }
+
+    #[test]
+    fn chat_window_uses_new_filename_without_original_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path().to_owned());
+        let (sender, _commands) = mpsc::channel();
+        app.engine.sender = sender;
+        let mut doc = Document::new(&dir.path().join("renamed.pdf"), "fixture".into());
+        doc.original_name = "original.pdf".into();
+        let ctx = egui::Context::default();
+        app.open_chat(&ctx, &doc);
+        let window = app
+            .chat_windows
+            .lock()
+            .unwrap()
+            .get(&doc.id)
+            .unwrap()
+            .clone();
+        assert_eq!(window.lock().unwrap().title, "renamed.pdf");
+        window.lock().unwrap().open = false;
+        app.choices.insert(
+            doc.id.clone(),
+            Choice {
+                name: "selected.pdf".into(),
+                ..Default::default()
+            },
+        );
+        app.open_chat(&ctx, &doc);
+        assert_eq!(window.lock().unwrap().title, "selected.pdf");
     }
 
     #[test]

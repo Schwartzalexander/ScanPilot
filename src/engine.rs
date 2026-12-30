@@ -26,6 +26,7 @@ use std::{
 #[allow(clippy::large_enum_variant)]
 pub enum Command {
     Configure(Config),
+    SetQuestionWebSearch(bool),
     Pause(bool),
     Refresh,
     Retry(String),
@@ -258,6 +259,10 @@ pub fn spawn(app_dir: PathBuf, config: Config) -> Result<EngineHandle> {
                             client = None;
                         }
                     }
+                    Command::SetQuestionWebSearch(enabled) => {
+                        worker.config.codex.question_web_search = enabled;
+                        client = None;
+                    }
                     Command::Exit => break,
                     _ => {}
                 }
@@ -274,6 +279,10 @@ pub fn spawn(app_dir: PathBuf, config: Config) -> Result<EngineHandle> {
                     Command::Configure(config) => {
                         let _ = chat_jobs.send(Command::Configure(config.clone()));
                         let _ = jobs.send(Command::Configure(config));
+                    }
+                    Command::SetQuestionWebSearch(enabled) => {
+                        let _ = chat_jobs.send(Command::SetQuestionWebSearch(enabled));
+                        let _ = jobs.send(Command::SetQuestionWebSearch(enabled));
                     }
                     Command::Preview { path, page, zoom } => {
                         let _ = previews.send((path, page, zoom));
@@ -1491,6 +1500,12 @@ impl Worker {
 
     fn command(&mut self, command: Command) -> Result<()> {
         match command {
+            Command::SetQuestionWebSearch(enabled) => {
+                let mut config = self.config.clone();
+                config.codex.question_web_search = enabled;
+                config.save(&self.app_dir)?;
+                self.config = config;
+            }
             Command::Configure(config) => {
                 config.validate()?;
                 if config.general.setup_complete {
@@ -2192,6 +2207,18 @@ mod tests {
             signature.2 = Instant::now() - Duration::from_secs(2);
         }
         worker.reconcile()
+    }
+
+    #[test]
+    fn question_research_toggle_persists_without_changing_other_settings() -> Result<()> {
+        let (_temporary, mut worker) = worker()?;
+        let original = toml::to_string(&worker.config)?;
+        worker.command(Command::SetQuestionWebSearch(false))?;
+        assert!(!Config::load(&worker.app_dir)?.codex.question_web_search);
+        worker.command(Command::SetQuestionWebSearch(true))?;
+        assert!(Config::load(&worker.app_dir)?.codex.question_web_search);
+        assert_eq!(toml::to_string(&worker.config)?, original);
+        Ok(())
     }
 
     #[test]
