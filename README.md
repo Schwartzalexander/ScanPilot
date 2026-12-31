@@ -123,6 +123,19 @@ The selected LLM interprets the rules from document text; missing required value
 are marked `unbekannt`, not invented. Local filename sanitation, length limits,
 collision protection and Undo remain in force. Check model-generated amounts.
 
+Profiles also support optional **Recipient rules**. Add multiple people with first
+and last names; select a name in the left column and write their natural-language
+LLM instructions on the right. Edit opens a small name dialog; deleting requires
+confirmation and removes the person's rules too. Apply the profile and save settings.
+For example: `Bei Dokumenten an Jenny Mustermann " (Jenny)" im Dateinamen ergänzen.
+Wenn der vorgeschlagene Ordnerpfad Jenny bereits kennzeichnet, nicht zusätzlich im
+Dateinamen ergänzen.` Rules are evaluated by the selected provider from document
+evidence, not by a simple name search; sender names and mere mentions do not count.
+The final naming step sees validated destination suggestions (or the fixed target).
+For folder-dependent omissions, all suggestions must satisfy the rule; without a
+destination the filename marker is retained. Review suggestions before filing;
+choosing a different folder manually does not regenerate the filename.
+
 ## Saved summaries, document questions and copyable values
 
 Right-click a document in the inbox **or History**:

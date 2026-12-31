@@ -5,6 +5,36 @@ pub fn set_language(language: &str) {
 }
 pub fn tr(text: &str) -> &str {
     let pair = match text {
+        "Recipient rules (optional)" => {
+            ("Empfängerregeln (optional)", "Recipient rules (optional)")
+        }
+        "Rules apply only to documents addressed to the selected person." => (
+            "Regeln gelten nur für Dokumente, die an die jeweilige Person adressiert sind.",
+            "Rules apply only to documents addressed to the selected person.",
+        ),
+        "Add new person…" => ("Neue Person hinzufügen…", "Add new person…"),
+        "Special instructions for the LLM" => (
+            "Besondere Anweisung für das LLM",
+            "Special instructions for the LLM",
+        ),
+        "Edit person…" => ("Person bearbeiten…", "Edit person…"),
+        "Delete person" => ("Person löschen", "Delete person"),
+        "Confirm deletion" => ("Löschen bestätigen", "Confirm deletion"),
+        "Delete person?" => ("Person löschen?", "Delete person?"),
+        "Delete this person and their special instructions?" => (
+            "Diese Person und ihre besonderen Anweisungen löschen?",
+            "Delete this person and their special instructions?",
+        ),
+        "Select a person to edit their rules." => (
+            "Eine Person auswählen, um ihre Regeln zu bearbeiten.",
+            "Select a person to edit their rules.",
+        ),
+        "First name" => ("Vorname", "First name"),
+        "Last name" => ("Nachname", "Last name"),
+        "Enter valid first and last names." => (
+            "Bitte gültigen Vor- und Nachnamen eingeben.",
+            "Enter valid first and last names.",
+        ),
         "Information" => ("Information", "Information"),
         "Close" => ("Schließen", "Close"),
         "Copy all text" => ("Gesamten Text kopieren", "Copy all text"),

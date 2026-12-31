@@ -129,6 +129,37 @@ pub struct FolderProfile {
     pub target_mode: TargetMode,
     pub fixed_target: PathBuf,
     pub naming: Naming,
+    pub persons: Vec<PersonRule>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersonRule {
+    pub first_name: String,
+    pub last_name: String,
+    pub instructions: String,
+}
+
+impl PersonRule {
+    pub fn display_name(&self) -> String {
+        format!("{} {}", self.first_name.trim(), self.last_name.trim())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.first_name.trim().is_empty()
+            || self.last_name.trim().is_empty()
+            || self.first_name.len() > 256
+            || self.last_name.len() > 256
+            || self.first_name.chars().any(char::is_control)
+            || self.last_name.chars().any(char::is_control)
+            || self.instructions.len() > 16384
+        {
+            bail!(
+                "Persons require first and last names (up to 256 bytes each) and rules up to 16 KB"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +181,7 @@ impl Default for FolderProfile {
             target_mode: TargetMode::Automatic,
             fixed_target: PathBuf::new(),
             naming: Naming::default(),
+            persons: vec![],
         }
     }
 }
@@ -576,6 +608,9 @@ impl Config {
                 bail!("Profile {}: invalid naming limits", profile.name);
             }
             crate::naming::validate_template(&profile.naming)?;
+            for person in &profile.persons {
+                person.validate()?;
+            }
             let normalized = normalized_path;
             let input = normalized(&profile.inbox.path);
             if !profile.inbox.path.as_os_str().is_empty() {
@@ -645,6 +680,44 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recipient_rules_roundtrip_and_remain_profile_local() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let mut config = Config::default();
+        config.inbox.path = temporary.path().join("input");
+        config.materialize_profiles();
+        let mut second = FolderProfile::default();
+        second.inbox.path = temporary.path().join("other");
+        second.persons = vec![
+            PersonRule {
+                first_name: "Jenny".into(),
+                last_name: "Mustermann".into(),
+                instructions: "Add (Jenny) unless the folder identifies Jenny.".into(),
+            },
+            PersonRule {
+                first_name: "Alex".into(),
+                last_name: "Mustermann".into(),
+                instructions: "Use (Alex).".into(),
+            },
+        ];
+        let expected = second.persons.clone();
+        config.folder_profiles.push(second);
+        config.save(temporary.path())?;
+        let restored = Config::load(temporary.path())?;
+        assert!(restored.folder_profiles[0].persons.is_empty());
+        assert_eq!(restored.folder_profiles[1].persons, expected);
+        assert_eq!(expected[0].display_name(), "Jenny Mustermann");
+        let legacy: FolderProfile = toml::from_str("name = 'Old profile'")?;
+        assert!(legacy.persons.is_empty());
+        let mut invalid = restored.clone();
+        invalid.folder_profiles[1].persons[0].first_name = " ".into();
+        assert!(invalid.validate().is_err());
+        invalid = restored;
+        invalid.folder_profiles[1].persons[0].instructions = "x".repeat(16385);
+        assert!(invalid.validate().is_err());
+        Ok(())
+    }
+
     #[test]
     fn legacy_scan_settings_migrate_losslessly_and_profiles_roundtrip() -> Result<()> {
         let temporary = tempfile::tempdir()?;

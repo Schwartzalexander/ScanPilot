@@ -90,11 +90,154 @@ struct DeleteRequest {
     history: bool,
 }
 
+#[derive(Default)]
 struct FolderProfileEditor {
     profile: FolderProfile,
     is_new: bool,
     error: Option<String>,
     confirm_delete: bool,
+    selected_person: Option<usize>,
+    person_editor: Option<PersonEditor>,
+    delete_person: Option<usize>,
+}
+
+struct PersonEditor {
+    index: Option<usize>,
+    person: crate::config::PersonRule,
+    error: Option<String>,
+}
+
+impl FolderProfileEditor {
+    fn persons_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading(tr("Recipient rules (optional)"));
+        ui.small(tr(
+            "Rules apply only to documents addressed to the selected person.",
+        ));
+        ui.columns(2, |columns| {
+            if columns[0].button(tr("Add new person…")).clicked() {
+                self.person_editor = Some(PersonEditor {
+                    index: None,
+                    person: Default::default(),
+                    error: None,
+                });
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("persons-list")
+                .max_height(160.0)
+                .show(&mut columns[0], |ui| {
+                    for (index, person) in self.profile.persons.iter().enumerate() {
+                        if ui
+                            .selectable_label(
+                                self.selected_person == Some(index),
+                                person.display_name(),
+                            )
+                            .clicked()
+                        {
+                            self.selected_person = Some(index);
+                        }
+                    }
+                });
+            if let Some(index) = self
+                .selected_person
+                .filter(|index| *index < self.profile.persons.len())
+            {
+                let person = &mut self.profile.persons[index];
+                columns[1].label(tr("Special instructions for the LLM"));
+                columns[1].add(
+                    egui::TextEdit::multiline(&mut person.instructions)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(5),
+                );
+                columns[1].horizontal(|ui| {
+                    if ui.button(tr("Edit person…")).clicked() {
+                        self.person_editor = Some(PersonEditor {
+                            index: Some(index),
+                            person: person.clone(),
+                            error: None,
+                        });
+                    }
+                    if ui.button(tr("Delete person")).clicked() {
+                        self.delete_person = Some(index);
+                    }
+                });
+            } else {
+                columns[1].label(tr("Select a person to edit their rules."));
+            }
+        });
+    }
+
+    fn person_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(mut editor) = self.person_editor.take() {
+            let mut save = false;
+            let mut cancel = false;
+            let modal = egui::Modal::new(egui::Id::new("person-editor")).show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.heading(tr(if editor.index.is_some() {
+                    "Edit person…"
+                } else {
+                    "Add new person…"
+                }));
+                ui.label(tr("First name"));
+                ui.text_edit_singleline(&mut editor.person.first_name);
+                ui.label(tr("Last name"));
+                ui.text_edit_singleline(&mut editor.person.last_name);
+                if let Some(error) = &editor.error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
+                ui.horizontal(|ui| {
+                    save = ui.button(tr("Save")).clicked();
+                    cancel = ui.button(tr("Cancel")).clicked();
+                });
+            });
+            if save {
+                editor.person.first_name = editor.person.first_name.trim().to_owned();
+                editor.person.last_name = editor.person.last_name.trim().to_owned();
+                if editor.person.validate().is_err() {
+                    editor.error = Some(tr("Enter valid first and last names.").into());
+                    self.person_editor = Some(editor);
+                } else if let Some(index) = editor.index {
+                    if let Some(person) = self.profile.persons.get_mut(index) {
+                        // Editing identity must not overwrite independently edited instructions.
+                        person.first_name = editor.person.first_name;
+                        person.last_name = editor.person.last_name;
+                    }
+                } else {
+                    self.profile.persons.push(editor.person);
+                    self.selected_person = Some(self.profile.persons.len() - 1);
+                }
+            } else if !cancel && !modal.should_close() {
+                self.person_editor = Some(editor);
+            }
+        } else if let Some(index) = self.delete_person {
+            let mut delete = false;
+            let mut cancel = false;
+            let modal = egui::Modal::new(egui::Id::new("person-delete")).show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.heading(tr("Delete person?"));
+                if let Some(person) = self.profile.persons.get(index) {
+                    ui.label(person.display_name());
+                }
+                ui.label(tr("Delete this person and their special instructions?"));
+                ui.horizontal(|ui| {
+                    delete = ui.button(tr("Confirm deletion")).clicked();
+                    cancel = ui.button(tr("Cancel")).clicked();
+                });
+            });
+            if delete {
+                if index < self.profile.persons.len() {
+                    self.profile.persons.remove(index);
+                    self.selected_person = if self.profile.persons.is_empty() {
+                        None
+                    } else {
+                        Some(index.min(self.profile.persons.len() - 1))
+                    };
+                }
+                self.delete_person = None;
+            } else if cancel || modal.should_close() {
+                self.delete_person = None;
+            }
+        }
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -3393,7 +3536,7 @@ impl App {
                 let mut profile = FolderProfile::default();
                 profile.inbox.path = PathBuf::new();
                 profile.naming = self.draft.naming.clone();
-                self.profile_editor = Some(FolderProfileEditor { profile, is_new: true, error: None, confirm_delete: false });
+                self.profile_editor = Some(FolderProfileEditor { profile, is_new: true, ..Default::default() });
             }
             if ui.button(tr("Add EV charging invoices…")).clicked() {
                 let mut profile = FolderProfile {
@@ -3405,7 +3548,7 @@ impl App {
                 profile.inbox.path = PathBuf::new();
                 profile.naming.instructions = "Datum im Format yyyy-MM-dd, gefolgt von Leerzeichen, Bindestrich, Leerzeichen, Anbieter/Ladesäulenbetreiber, Leerzeichen, Bindestrich, Leerzeichen, Gesamtbetrag mit Währung, Leerzeichen, Bindestrich, Leerzeichen, Preis pro kWh mit Währung und Einheit.".into();
                 profile.naming.max_filename_chars = 160;
-                self.profile_editor = Some(FolderProfileEditor { profile, is_new: true, error: None, confirm_delete: false });
+                self.profile_editor = Some(FolderProfileEditor { profile, is_new: true, ..Default::default() });
             }
         });
         egui::ScrollArea::horizontal()
@@ -3472,6 +3615,7 @@ impl App {
                                     is_new: false,
                                     error: None,
                                     confirm_delete: false,
+                                    ..Default::default()
                                 });
                             }
                             ui.end_row();
@@ -3535,6 +3679,10 @@ impl App {
                             ui.add(egui::DragValue::new(&mut profile.naming.alternative_count).range(0..=3));
                         });
                         ui.separator();
+                        // End the profile borrow before rendering the two-column person editor.
+                        editor.persons_ui(ui);
+                        let profile = &mut editor.profile;
+                        ui.separator();
                         path_list(ui, "Excluded folders", &mut profile.excluded_paths);
                         ui.small(tr("Excluded subtrees are not monitored or suggested as destinations for this profile."));
                         ui.checkbox(&mut profile.inbox.process_existing, tr("Process existing files"));
@@ -3558,6 +3706,7 @@ impl App {
                         }
                     });
                 });
+                editor.person_dialogs(ctx);
             },
         );
         if delete {
@@ -7321,7 +7470,7 @@ mod tests {
                 }
                 _ => None,
             })
-            .last()
+            .next_back()
             .unwrap();
         frame(vec![egui::Event::PointerMoved(pos)]);
         let texts = rendered_text(frame(vec![]));
@@ -7532,6 +7681,133 @@ mod tests {
     }
 
     #[test]
+    fn recipient_editor_add_edit_select_and_confirm_delete() {
+        set_language("en");
+        let ctx = egui::Context::default();
+        let mut editor = FolderProfileEditor::default();
+        let frame = |editor: &mut FolderProfileEditor, events| {
+            ctx.run(raw_frame(900.0, 700.0, events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| editor.persons_ui(ui));
+                editor.person_dialogs(ctx);
+            })
+        };
+        frame(&mut editor, vec![]);
+        let output = frame(&mut editor, vec![]);
+        frame(
+            &mut editor,
+            pointer_click(
+                text_position(&output, "Add new person…"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert!(editor.person_editor.is_some());
+        let output = frame(&mut editor, vec![]);
+        text_position(&output, "First name");
+        text_position(&output, "Last name");
+        frame(
+            &mut editor,
+            pointer_click(text_position(&output, "Save"), egui::PointerButton::Primary),
+        );
+        assert!(editor.person_editor.as_ref().unwrap().error.is_some());
+        assert!(editor.profile.persons.is_empty());
+        let person = &mut editor.person_editor.as_mut().unwrap().person;
+        person.first_name = " Jenny ".into();
+        person.last_name = " Mustermann ".into();
+        let output = frame(&mut editor, vec![]);
+        frame(
+            &mut editor,
+            pointer_click(text_position(&output, "Save"), egui::PointerButton::Primary),
+        );
+        assert_eq!(editor.profile.persons[0].display_name(), "Jenny Mustermann");
+        assert_eq!(editor.selected_person, Some(0));
+        editor.profile.persons[0].instructions = "Add (Jenny).".into();
+        editor.profile.persons.push(crate::config::PersonRule {
+            first_name: "Alex".into(),
+            last_name: "Mustermann".into(),
+            instructions: "Add (Alex).".into(),
+        });
+        let output = frame(&mut editor, vec![]);
+        let name_pos = text_position(&output, "Jenny Mustermann");
+        let rule_pos = text_position(&output, "Special instructions for the LLM");
+        assert!(
+            name_pos.x < rule_pos.x,
+            "List must be left of the rule editor"
+        );
+        frame(
+            &mut editor,
+            pointer_click(
+                text_position(&output, "Alex Mustermann"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert_eq!(editor.selected_person, Some(1));
+        let output = frame(&mut editor, vec![]);
+        frame(
+            &mut editor,
+            pointer_click(
+                text_position(&output, "Edit person…"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        editor.person_editor.as_mut().unwrap().person.first_name = "Alexander".into();
+        let output = frame(&mut editor, vec![]);
+        frame(
+            &mut editor,
+            pointer_click(text_position(&output, "Save"), egui::PointerButton::Primary),
+        );
+        assert_eq!(
+            editor.profile.persons[1].display_name(),
+            "Alexander Mustermann"
+        );
+        assert_eq!(editor.profile.persons[1].instructions, "Add (Alex).");
+        assert_eq!(editor.profile.persons[0].instructions, "Add (Jenny).");
+        let output = frame(&mut editor, vec![]);
+        frame(
+            &mut editor,
+            pointer_click(
+                text_position(&output, "Delete person"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert_eq!(
+            editor.profile.persons.len(),
+            2,
+            "Opening confirmation must not delete"
+        );
+        let output = frame(&mut editor, vec![]);
+        text_position(&output, "Delete person?");
+        frame(
+            &mut editor,
+            pointer_click(
+                text_position(&output, "Cancel"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert_eq!(editor.profile.persons.len(), 2);
+        assert!(editor.delete_person.is_none());
+        let output = frame(&mut editor, vec![]);
+        frame(
+            &mut editor,
+            pointer_click(
+                text_position(&output, "Delete person"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        let output = frame(&mut editor, vec![]);
+        frame(
+            &mut editor,
+            pointer_click(
+                text_position(&output, "Confirm deletion"),
+                egui::PointerButton::Primary,
+            ),
+        );
+        assert_eq!(editor.profile.persons.len(), 1);
+        assert_eq!(editor.selected_person, Some(0));
+        assert_eq!(editor.profile.persons[0].instructions, "Add (Jenny).");
+        set_language("de");
+    }
+
+    #[test]
     fn profile_editor_applies_only_to_draft_and_cancel_preserves_it() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = test_app(directory.path().to_owned());
@@ -7545,6 +7821,7 @@ mod tests {
             is_new: false,
             error: None,
             confirm_delete: false,
+            ..Default::default()
         });
         let ctx = egui::Context::default();
         // Headless fallback exercises the editor controls, not OS window behavior.
@@ -7583,6 +7860,7 @@ mod tests {
             is_new: false,
             error: None,
             confirm_delete: false,
+            ..Default::default()
         });
         let output = frame(&mut app, vec![]);
         frame(

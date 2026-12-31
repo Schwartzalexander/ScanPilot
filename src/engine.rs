@@ -1082,12 +1082,25 @@ impl Worker {
         if doc.metadata.is_none() {
             let pages = pages.clone();
             self.transition(doc, "analyzing", test)?;
-            let mut metadata = llm.analyze_named(&pages, &config.naming, &doc.fallback_date)?;
+            let mut metadata = if let Some(profile) = &profile {
+                llm.analyze_profile(&pages, profile, &doc.fallback_date)?
+            } else {
+                llm.analyze_named(&pages, &config.naming, &doc.fallback_date)?
+            };
             if metadata.document_date.is_none() {
                 metadata.document_date = naming::explicit_document_date(&pages);
             }
             self.check_source(doc)?;
-            doc.names = naming::generate(&metadata, &doc.fallback_date, &config.naming)?;
+            // Recipient profiles need validated destination context before any
+            // filename suggestion is complete. Do not persist provisional names.
+            doc.names = if profile
+                .as_ref()
+                .is_some_and(|profile| !profile.persons.is_empty())
+            {
+                vec![]
+            } else {
+                naming::generate(&metadata, &doc.fallback_date, &config.naming)?
+            };
             doc.metadata = Some(metadata);
             populate_profile(doc);
             if !test {
@@ -1145,25 +1158,11 @@ impl Worker {
             });
             doc.duplicate_paths.sort();
             doc.duplicate_paths.dedup();
-            let already_renamed = self.store.operations()?.iter().any(|operation| {
-                operation.document_id == doc.id
-                    && operation.kind == "rename"
-                    && operation.status == "completed"
-                    && operation.hash == doc.current_hash
-                    && operation.destination == doc.path
-            });
-            if !already_renamed {
-                self.transition(doc, "renaming", false)?;
-                let source = PathBuf::from(&doc.path);
-                let desired = naming::available_path(
-                    source.parent().context("No parent folder")?,
-                    doc.names.first().context("No valid filename")?,
-                    config.naming.max_filename_chars,
-                    Some(&source),
-                )?;
-                if desired != source {
-                    filing::move_document(&self.store, doc, &desired, "rename")?;
-                }
+            if profile
+                .as_ref()
+                .is_none_or(|profile| profile.persons.is_empty())
+            {
+                self.rename_analyzed_document(doc, &config)?;
             }
         }
         self.check_cancel()?;
@@ -1214,7 +1213,12 @@ impl Worker {
         } else if candidates.is_empty() {
             vec![]
         } else {
-            match llm.rank(metadata, &candidates) {
+            let ranking = if let Some(profile) = &profile {
+                llm.rank_profile(metadata, &candidates, profile)
+            } else {
+                llm.rank(metadata, &candidates)
+            };
+            match ranking {
                 Ok(destinations) => index::refine_destinations(&candidates, metadata, destinations),
                 Err(error) => {
                     classification_error = Some(format!(
@@ -1232,6 +1236,32 @@ impl Worker {
                 }))
                 && index::preview_destination(&config, d).is_ok()
         });
+        if let Some(profile) = profile
+            .as_ref()
+            .filter(|profile| !profile.persons.is_empty())
+        {
+            let pages = if config.ocr.llm_correction {
+                &doc.corrected_pages
+            } else {
+                &doc.pages
+            };
+            doc.names = llm.recipient_names(
+                pages,
+                metadata,
+                profile,
+                &doc.destinations,
+                &doc.fallback_date,
+            )?;
+        }
+        self.check_cancel()?;
+        self.check_source(doc)?;
+        if !test
+            && profile
+                .as_ref()
+                .is_some_and(|profile| !profile.persons.is_empty())
+        {
+            self.rename_analyzed_document(doc, &config)?;
+        }
         self.check_cancel()?;
         self.check_source(doc)?;
         doc.status = if doc.duplicate_paths.is_empty() {
@@ -1264,6 +1294,30 @@ impl Worker {
                     "ScanPilot: ready for review",
                     &format!("{name}\n{folder}"),
                 );
+            }
+        }
+        Ok(())
+    }
+
+    fn rename_analyzed_document(&mut self, doc: &mut Document, config: &Config) -> Result<()> {
+        let already_renamed = self.store.operations()?.iter().any(|operation| {
+            operation.document_id == doc.id
+                && operation.kind == "rename"
+                && operation.status == "completed"
+                && operation.hash == doc.current_hash
+                && operation.destination == doc.path
+        });
+        if !already_renamed {
+            self.transition(doc, "renaming", false)?;
+            let source = PathBuf::from(&doc.path);
+            let desired = naming::available_path(
+                source.parent().context("No parent folder")?,
+                doc.names.first().context("No valid filename")?,
+                config.naming.max_filename_chars,
+                Some(&source),
+            )?;
+            if desired != source {
+                filing::move_document(&self.store, doc, &desired, "rename")?;
             }
         }
         Ok(())
@@ -2076,6 +2130,8 @@ mod tests {
         fail_image_page: Option<usize>,
         mutate_image_source: Option<PathBuf>,
         image_numeric_change: bool,
+        recipient_calls: AtomicUsize,
+        fail_recipient: bool,
     }
     impl MockLlm {
         fn new() -> Self {
@@ -2093,10 +2149,32 @@ mod tests {
                 fail_image_page: None,
                 mutate_image_source: None,
                 image_numeric_change: false,
+                recipient_calls: AtomicUsize::new(0),
+                fail_recipient: false,
             }
         }
     }
     impl LlmBackend for MockLlm {
+        fn recipient_names(
+            &self,
+            pages: &[OcrPage],
+            metadata: &Metadata,
+            profile: &crate::config::FolderProfile,
+            destinations: &[Destination],
+            fallback: &str,
+        ) -> Result<Vec<String>> {
+            self.recipient_calls.fetch_add(1, Ordering::SeqCst);
+            ensure!(!self.fail_recipient, "Mock recipient task failed");
+            ensure!(!pages.is_empty(), "Missing document evidence");
+            ensure!(profile.persons[0].first_name == "Jenny", "Wrong profile");
+            ensure!(
+                !destinations.is_empty(),
+                "Final naming ran before destination selection"
+            );
+            let mut result = metadata.clone();
+            result.description.push_str(" (Jenny)");
+            naming::generate(&result, fallback, &profile.naming)
+        }
         fn supports_vision(&self) -> Result<bool> {
             Ok(self.vision)
         }
@@ -2218,6 +2296,75 @@ mod tests {
         worker.command(Command::SetQuestionWebSearch(true))?;
         assert!(Config::load(&worker.app_dir)?.codex.question_web_search);
         assert_eq!(toml::to_string(&worker.config)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn recipient_naming_uses_destinations_before_rename_and_failure_preserves_source() -> Result<()>
+    {
+        for mode in [
+            crate::config::TargetMode::Automatic,
+            crate::config::TargetMode::Fixed,
+        ] {
+            let (_temporary, mut worker) = worker()?;
+            worker.config.materialize_profiles();
+            worker.config.folder_profiles[0].target_mode = mode;
+            worker.config.folder_profiles[0].fixed_target = worker.config.archive.roots[0].clone();
+            worker.config.folder_profiles[0]
+                .persons
+                .push(crate::config::PersonRule {
+                    first_name: "Jenny".into(),
+                    last_name: "Mustermann".into(),
+                    instructions: "Add (Jenny).".into(),
+                });
+            worker.config.ocr.llm_correction = false;
+            let source = worker.config.primary_inbox().join("recipient.pdf");
+            fs::write(&source, pdf_bytes('A'))?;
+            discover(&mut worker)?;
+            let mut document = worker.store.documents()?.remove(0);
+            let mut llm = MockLlm::new();
+            let mut test_document = document.clone();
+            worker.process_with_backends(&mut test_document, true, &MockPdf::new(), &llm)?;
+            assert!(source.exists());
+            assert!(test_document.names[0].ends_with("Synthetic invoice (Jenny).pdf"));
+            llm.fail_recipient = true;
+            assert!(
+                worker
+                    .process_with_backends(&mut document, false, &MockPdf::new(), &llm)
+                    .is_err()
+            );
+            assert!(source.exists());
+            assert!(
+                document.names.is_empty(),
+                "Failed recipient tasks must not expose provisional names"
+            );
+            assert!(
+                worker
+                    .store
+                    .operations()?
+                    .iter()
+                    .all(|op| op.kind != "rename")
+            );
+            llm.fail_recipient = false;
+            worker.process_with_backends(&mut document, false, &MockPdf::new(), &llm)?;
+            assert_eq!(llm.recipient_calls.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                llm.rankings.load(Ordering::SeqCst),
+                if mode == crate::config::TargetMode::Fixed {
+                    0
+                } else {
+                    3
+                }
+            );
+            assert!(document.path.ends_with("Synthetic invoice (Jenny).pdf"));
+            assert!(Path::new(&document.path).exists());
+            assert!(!source.exists());
+            assert!(!document.destinations.is_empty());
+            assert_eq!(
+                worker.store.document(&document.id)?.unwrap().names,
+                document.names
+            );
+        }
         Ok(())
     }
 

@@ -121,16 +121,16 @@ fn run_session(args: Vec<String>, app_dir: PathBuf, config: Config) -> Result<()
             },
         )?;
         let corrected = correction.pages;
-        let mut metadata = scanpilot::llm::LlmBackend::analyze_named(
+        let mut metadata = scanpilot::llm::LlmBackend::analyze_profile(
             &llm,
             &corrected,
-            &config.naming,
+            &profile,
             &document.fallback_date,
         )?;
         if metadata.document_date.is_none() {
             metadata.document_date = scanpilot::naming::explicit_document_date(&corrected);
         }
-        let names = scanpilot::naming::generate(
+        let mut names = scanpilot::naming::generate(
             &metadata,
             &chrono::Local::now().format("%Y-%m-%d").to_string(),
             &config.naming,
@@ -173,9 +173,19 @@ fn run_session(args: Vec<String>, app_dir: PathBuf, config: Config) -> Result<()
             scanpilot::index::refine_destinations(
                 &candidates,
                 &metadata,
-                llm.rank(&metadata, &candidates)?,
+                scanpilot::llm::LlmBackend::rank_profile(&llm, &metadata, &candidates, &profile)?,
             )
         };
+        if !profile.persons.is_empty() {
+            names = scanpilot::llm::LlmBackend::recipient_names(
+                &llm,
+                &corrected,
+                &metadata,
+                &profile,
+                &destinations,
+                &document.fallback_date,
+            )?;
+        }
         anyhow::ensure!(
             filing::hash_file(&path)? == before,
             "Test mode changed source bytes"

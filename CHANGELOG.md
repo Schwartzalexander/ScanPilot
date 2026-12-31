@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.17.0 — Per-profile recipient rules
+
+- Add optional, independent recipient lists to folder profiles, with first/last-name dialogs, a two-column rule editor and confirmed deletion.
+- Pass recipient rules to the selected local or ChatGPT LLM during analysis and destination ranking; distinguish addressees from senders and other mentioned people.
+- Generate final filenames after validated destination suggestions, supporting instructions such as adding “(Jenny)” only when the suggested folder paths do not already identify her.
+- Preserve existing profiles without recipient rules, document contents, filing confirmation, filename validation and Undo.
+
 ## 0.16.0 — Compact document-question header
 
 - Show only the new/current filename in document-question windows, including their window titles.
