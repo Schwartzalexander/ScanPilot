@@ -3644,7 +3644,11 @@ impl App {
                 set_language(&language);
                 cancel = ctx.input(|i| i.viewport().close_requested());
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.vertical(|ui| {
+                    let footer_height = if editor.is_new { 64.0 } else { 118.0 };
+                    egui::ScrollArea::vertical()
+                        .max_height((ui.available_height() - footer_height).max(100.0))
+                        .show(ui, |ui| {
                         let profile = &mut editor.profile;
                         ui.heading(tr("Folder profile"));
                         ui.label(tr("Profile name"));
@@ -3694,16 +3698,19 @@ impl App {
                         if let Some(error) = &editor.error {
                             ui.colored_label(egui::Color32::LIGHT_RED, error);
                         }
-                        ui.separator();
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        apply = ui.button(tr("Apply to settings draft")).clicked();
+                        cancel |= ui.button(tr("Cancel")).clicked();
+                    });
+                    ui.small(tr("Changes become active only after saving the main settings window."));
+                    if !editor.is_new {
                         ui.horizontal(|ui| {
-                            apply = ui.button(tr("Apply to settings draft")).clicked();
-                            cancel |= ui.button(tr("Cancel")).clicked();
-                        });
-                        ui.small(tr("Changes become active only after saving the main settings window."));
-                        if !editor.is_new {
                             ui.checkbox(&mut editor.confirm_delete, tr("Remove this profile (files and history are retained)"));
                             delete = ui.add_enabled(editor.confirm_delete && self.draft.folder_profiles.len() > 1, egui::Button::new(tr("Remove profile"))).clicked();
-                        }
+                        });
+                    }
                     });
                 });
                 editor.person_dialogs(ctx);

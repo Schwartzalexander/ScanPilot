@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.17.1 — Fixed folder-profile actions
+
+- Keep the apply/cancel actions and profile-removal controls at the bottom of the folder-profile window while the profile form scrolls independently.
+
 ## 0.17.0 — Per-profile recipient rules
 
 - Add optional, independent recipient lists to folder profiles, with first/last-name dialogs, a two-column rule editor and confirmed deletion.
