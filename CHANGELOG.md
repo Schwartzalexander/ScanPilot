@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.17.2 — Ground recipient rules in recognized addressees
+
+- Keep all configured person identities and rules out of ordinary filename analysis to avoid priming recipient names into descriptions.
+- Apply a person's rule only when the complete name is present in both recognized page text and extracted addressees; never infer aliases, changed surnames or substring matches.
+- Return normal filename suggestions directly when no rule matches. For verified matches, edit existing names minimally instead of reanalyzing and rewriting the whole document.
+- Remove unsolicited addressee suffixes from default descriptions while preserving factual metadata and explicit custom naming instructions.
+- Validate the count, uniqueness, length and Windows safety of all rule-edited alternatives; add synthetic regressions for absent recipients, mere mentions, joint addressees and folder-dependent omissions.
+
 ## 0.17.1 — Fixed folder-profile actions
 
 - Keep the apply/cancel actions and profile-removal controls at the bottom of the folder-profile window while the profile form scrolls independently.

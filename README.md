@@ -129,8 +129,14 @@ LLM instructions on the right. Edit opens a small name dialog; deleting requires
 confirmation and removes the person's rules too. Apply the profile and save settings.
 For example: `Bei Dokumenten an Jenny Mustermann " (Jenny)" im Dateinamen ergänzen.
 Wenn der vorgeschlagene Ordnerpfad Jenny bereits kennzeichnet, nicht zusätzlich im
-Dateinamen ergänzen.` Rules are evaluated by the selected provider from document
-evidence, not by a simple name search; sender names and mere mentions do not count.
+Dateinamen ergänzen.` The full configured name must occur in both recognized
+page text and the extracted addressee field. Matching ignores case, Unicode
+normalization and line breaks but does not guess aliases or changed surnames.
+Sender names and mere mentions do not count as addressees. Ordinary filename
+analysis receives no person list or special rules and does not append recipient
+names by default; explicit custom naming instructions are preserved.
+Only verified matching rules are passed to the selected provider, which minimally
+edits the existing names. Without a match, no extra naming request is made.
 The final naming step sees validated destination suggestions (or the fixed target).
 For folder-dependent omissions, all suggestions must satisfy the rule; without a
 destination the filename marker is retained. Review suggestions before filing;

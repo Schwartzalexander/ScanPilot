@@ -1214,7 +1214,16 @@ impl Worker {
             vec![]
         } else {
             let ranking = if let Some(profile) = &profile {
-                llm.rank_profile(metadata, &candidates, profile)
+                llm.rank_profile(
+                    metadata,
+                    &candidates,
+                    profile,
+                    if config.ocr.llm_correction {
+                        &doc.corrected_pages
+                    } else {
+                        &doc.pages
+                    },
+                )
             } else {
                 llm.rank(metadata, &candidates)
             };

@@ -12,6 +12,45 @@ const FIELDS: &[&str] = &[
     "reference",
     "year",
 ];
+
+/// Default descriptions must not gain an addressee suffix merely because
+/// recipient rules exist. Keep all factual metadata and meaningful wording.
+pub(crate) fn without_recipient_suffixes(metadata: &Metadata) -> Result<Metadata> {
+    let mut result = metadata.clone();
+    let Some(recipient) = &metadata.recipient else {
+        return Ok(result);
+    };
+    let separator = regex::Regex::new(r"(?i)\s+(?:und|and)\s+|[;&]")?;
+    let title = regex::Regex::new(r"(?i)^(?:(?:herr|frau|mr|mrs|ms|dr|prof)\.?\s+)+")?;
+    let mut suffixes = Vec::new();
+    for name in separator.split(recipient) {
+        let name = title.replace(name.trim(), "");
+        let words: Vec<_> = name.split_whitespace().map(regex::escape).collect();
+        if words.len() >= 2 {
+            suffixes.push(regex::Regex::new(&format!(
+                r"(?i)(?:\s+(?:(?:für|for|an|und|and)\s+)?\(?|\s*[-–—,:;(]\s*){}[). ]*$",
+                words.join(r"\s+")
+            ))?);
+        }
+    }
+    for description in
+        std::iter::once(&mut result.description).chain(result.alternative_descriptions.iter_mut())
+    {
+        for _ in 0..suffixes.len() {
+            for pattern in &suffixes {
+                if let Some(found) = pattern.find(description) {
+                    let prefix = description[..found.start()]
+                        .trim_end_matches([' ', '-', '–', '—', ',', ';', ':']);
+                    if !prefix.is_empty() {
+                        *description = prefix.to_owned();
+                    }
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
 pub fn validate_template(c: &Naming) -> Result<()> {
     if c.instructions.len() > 16384 {
         bail!("Naming rules must not exceed 16 KB");
@@ -249,6 +288,40 @@ pub fn available_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_recipient_suffix_cleanup_preserves_facts_and_description_content() {
+        let metadata = Metadata {
+            recipient: Some("Herr Alex Example und Frau Jennifer Maiden".into()),
+            description: "Ladeanbieter Ladekarte Alex Example".into(),
+            alternative_descriptions: vec![
+                "Mobilfunk Tarifinformation für Alex Example".into(),
+                "Bank Mitteilung (Jennifer Maiden)".into(),
+                "Bank Mitteilung Alex Example und Jennifer Maiden".into(),
+                "Unveränderte Beschreibung".into(),
+                "Verein Alex Example Jahresbericht".into(),
+                "Alex Example".into(),
+            ],
+            summary: "Factual summary naming Alex Example".into(),
+            ..Default::default()
+        };
+        let cleaned = without_recipient_suffixes(&metadata).unwrap();
+        assert_eq!(cleaned.description, "Ladeanbieter Ladekarte");
+        assert_eq!(
+            cleaned.alternative_descriptions,
+            [
+                "Mobilfunk Tarifinformation",
+                "Bank Mitteilung",
+                "Bank Mitteilung",
+                "Unveränderte Beschreibung",
+                "Verein Alex Example Jahresbericht",
+                "Alex Example",
+            ]
+        );
+        assert_eq!(cleaned.recipient, metadata.recipient);
+        assert_eq!(cleaned.summary, metadata.summary);
+        assert_eq!(metadata.description, "Ladeanbieter Ladekarte Alex Example");
+    }
+
     #[test]
     fn descriptive_rules_use_complete_stem_without_a_second_date_and_still_validate() {
         let config = Naming {

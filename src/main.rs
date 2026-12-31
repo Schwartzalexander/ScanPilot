@@ -173,7 +173,13 @@ fn run_session(args: Vec<String>, app_dir: PathBuf, config: Config) -> Result<()
             scanpilot::index::refine_destinations(
                 &candidates,
                 &metadata,
-                scanpilot::llm::LlmBackend::rank_profile(&llm, &metadata, &candidates, &profile)?,
+                scanpilot::llm::LlmBackend::rank_profile(
+                    &llm,
+                    &metadata,
+                    &candidates,
+                    &profile,
+                    &corrected,
+                )?,
             )
         };
         if !profile.persons.is_empty() {
